@@ -81,8 +81,8 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
     return results
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="Serkan Erdemir")
-max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
+author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
+max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 1000, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
 
