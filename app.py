@@ -6,7 +6,7 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
-st.caption("kuantum kulr — Akademik eser ve atıf dağılımı incelemesi")
+st.caption("Akademik eser ve atıf dağılımı incelemesi")
 
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 S2_BASE = "https://api.semanticscholar.org/graph/v1"
