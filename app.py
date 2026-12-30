@@ -9,16 +9,34 @@ st.title("OpenAlex Akademisyen Atıf İnceleyici")
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 
 
+def _get_json(url: str, params: dict, timeout: int = 30, raise_on_final_error: bool = False) -> dict:
+    for attempt in range(2):
+        try:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(2)
+                continue
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            if raise_on_final_error:
+                raise
+            return {}
+    return {}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def search_authors(query: str):
-    r = requests.get(
+    data = _get_json(
         "https://api.openalex.org/authors",
         params={"search": query.strip(), "per-page": 5},
-        headers=HEADERS,
         timeout=20,
+        raise_on_final_error=True,
     )
-    r.raise_for_status()
-    return r.json().get("results", [])
+    return data.get("results", [])
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -27,7 +45,7 @@ def fetch_author_works(author_id: str, max_works: int):
     cursor = "*"
     while len(works) < max_works and cursor:
         page_size = min(200, max_works - len(works))
-        r = requests.get(
+        data = _get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"author.id:{author_id}",
@@ -36,11 +54,9 @@ def fetch_author_works(author_id: str, max_works: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,cited_by_count,authorships",
             },
-            headers=HEADERS,
             timeout=30,
+            raise_on_final_error=True,
         )
-        r.raise_for_status()
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
@@ -57,7 +73,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
     chunk_filter = "|".join(chunk_ids)
 
     while cursor and pages < max_pages_per_chunk:
-        r = requests.get(
+        data = _get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"cites:{chunk_filter}",
@@ -65,12 +81,9 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,authorships",
             },
-            headers=HEADERS,
             timeout=30,
+            raise_on_final_error=False,
         )
-        if r.status_code != 200:
-            break
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
@@ -167,7 +180,12 @@ with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İste
     )
 
 if author_query.strip():
-    authors = search_authors(author_query)
+    try:
+        authors = search_authors(author_query)
+    except Exception as exc:
+        st.error(f"Yazar araması sırasında hata oluştu: {exc}")
+        st.stop()
+
     if not authors:
         st.warning("Yazar bulunamadı.")
         st.stop()
@@ -179,8 +197,12 @@ if author_query.strip():
     selected_label = st.selectbox("Profil seçin", list(options.keys()))
     author_id = options[selected_label]
 
-    with st.spinner("Yazar eserleri çekiliyor..."):
-        author_works = fetch_author_works(author_id, max_works)
+    try:
+        with st.spinner("Yazar eserleri çekiliyor..."):
+            author_works = fetch_author_works(author_id, max_works)
+    except Exception as exc:
+        st.error(f"Eserler çekilirken hata oluştu: {exc}")
+        st.stop()
 
     work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
     if not work_ids:
