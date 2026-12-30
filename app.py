@@ -1,19 +1,53 @@
+import csv
+import io
 import time
+import urllib.parse
+
 import pandas as pd
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
-st.title("OpenAlex Akademisyen Atıf İnceleyici")
 
-HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
+HEADERS = {"User-Agent": "mailto:research-check@example.org"}
+
+TITLES = [
+    "Low-Carbon Economic Growth and Bio-Renewable Energy Efficiency in Top High-Income European Union (EU) Countries: Role of Bank-Based Financial Development",
+    "The Nexus Between Green Finance, Green Energy, Green Technology, and Fintech: A Pathway to Sustainable Development",
+    "The Anticancer Effect of Curcumin and Piperine Combination in Non-Small Cell Lung Cancer Cells",
+    "Impar ganglion block for patients with persistent posttraumatic coccydynia",
+    "Can the Systemic Immune-Inflammation Index Predict the Risk of Postoperative Atrial Fibrillation in Patients with Low Ejection Fraction Undergoing Coronary Artery Bypass Grafting?",
+    "Yapay Zekâ Sohbet Robotunun Yenilik Hizmet Kalitesinin Ölçülmesi: E-Ticaret, Sağlık ve Gastronomi Platformlarının Kıyaslanması",
+    "Comparison of computed tomography texture analysis findings of ground glass opacities detected in coronavirus disease 2019 and other viral pneumonias",
+    "The Effect of Electromagnetic Field Exposure on Fetal Development",
+    "Evaluation of UCA1/miR-138/CDK6 Network in the Patients with Laryngeal Squamous Cell Carcinoma",
+    "The Use of Propofol to Induce Anesthesia can Mitigate the Oxidative Stress Created by Laparoscopic Cholecystectomy, but not Thiopental",
+    "Factors Related to Middle-Long-Term Mortality in Acute Kidney Injury",
+    "Apigenin-7-Glucoside Attenuates Hydrogen Peroxide-Induced Oxidative Stress and Neuronal Death in SH-SY5Y Cells Via Activation of Antioxidant Enzymes System and Inhibition of Caspases Genes Expression",
+    "Preliminary design and analysis of an afterburner module",
+    "The Role of Online Communication Platforms in Maintaining Social Connectedness When Face-to-face Communication is Restricted",
+    "Is Acteoside Effects on Colon Cancer Stem Cells Via Inflamation or Apoptosis?",
+]
+
+CSV_FIELDNAMES = [
+    "citation_scope",
+    "citing_work_title",
+    "citing_authors",
+    "citing_work_id",
+    "citing_year",
+    "cited_work_title",
+    "cited_authors",
+    "cited_work_id",
+    "cited_year",
+]
 
 
-def inject_analytics():
-    # İsteğe bağlı: Plausible, Umami veya Google Analytics script kodunu buraya ekleyin.
-    # Kişi adı/e-posta kaydetmez; yalnızca anonim ziyaret sayıları verir.
-    analytics_html = st.secrets.get("ANALYTICS_HTML", "") if hasattr(st, "secrets") else ""
+def inject_analytics() -> None:
+    try:
+        analytics_html = st.secrets.get("ANALYTICS_HTML", "") if hasattr(st, "secrets") else ""
+    except Exception:
+        analytics_html = ""
     if analytics_html and str(analytics_html).strip():
         components.html(str(analytics_html), height=0, width=0)
 
@@ -21,68 +55,92 @@ def inject_analytics():
 inject_analytics()
 
 
+def short_id(openalex_id: str) -> str:
+    return (openalex_id or "").rstrip("/").split("/")[-1]
+
+
+def safe_get_json(url: str, params: dict | None = None, timeout: int = 25) -> dict:
+    for attempt in range(2):
+        try:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(2)
+                continue
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            return {}
+    return {}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def search_authors(query: str):
-    r = requests.get(
+def search_authors(query: str, affiliation: str = "") -> list[dict]:
+    combined = " ".join(p.strip() for p in [query, affiliation] if p and p.strip())
+    if not combined:
+        return []
+    data = safe_get_json(
         "https://api.openalex.org/authors",
-        params={"search": query.strip(), "per-page": 5},
-        headers=HEADERS,
+        params={"search": combined, "per-page": 8},
         timeout=20,
     )
-    r.raise_for_status()
-    return r.json().get("results", [])
+    results = data.get("results", [])
+    if not results and affiliation.strip():
+        fallback = safe_get_json(
+            "https://api.openalex.org/authors",
+            params={"search": query.strip(), "per-page": 8},
+            timeout=20,
+        )
+        results = fallback.get("results", [])
+    return results
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_author_works(author_id: str, max_works: int):
+def fetch_author_works(author_id: str, max_works: int) -> list[dict]:
     works = []
     cursor = "*"
     while len(works) < max_works and cursor:
         page_size = min(200, max_works - len(works))
-        r = requests.get(
+        data = safe_get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"author.id:{author_id}",
                 "sort": "cited_by_count:desc",
                 "per-page": page_size,
                 "cursor": cursor,
-                "select": "id,title,publication_year,cited_by_count,authorships",
+                "select": "id,title,publication_year,cited_by_count,authorships,referenced_works",
             },
-            headers=HEADERS,
             timeout=30,
         )
-        r.raise_for_status()
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
         works.extend(batch)
         cursor = (data.get("meta") or {}).get("next_cursor")
-    return works
+        time.sleep(0.1)
+    return works[:max_works]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
+def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int) -> list[dict]:
     results = []
     cursor = "*"
     pages = 0
     chunk_filter = "|".join(chunk_ids)
 
     while cursor and pages < max_pages_per_chunk:
-        r = requests.get(
+        data = safe_get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"cites:{chunk_filter}",
                 "per-page": 200,
                 "cursor": cursor,
-                "select": "id,title,publication_year,authorships",
+                "select": "id,title,publication_year,authorships,referenced_works",
             },
-            headers=HEADERS,
             timeout=30,
         )
-        if r.status_code != 200:
-            break
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
@@ -93,7 +151,26 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
     return results
 
 
-def render_red_bar_chart(top15_df: pd.DataFrame):
+@st.cache_data(ttl=3600, show_spinner=False)
+def search_work_by_title(title: str) -> dict | None:
+    q = urllib.parse.quote(title)
+    data = safe_get_json(
+        f"https://api.openalex.org/works?search={q}&per-page=1",
+        timeout=20,
+    )
+    results = data.get("results", [])
+    return results[0] if results else None
+
+
+def extract_author_names(work: dict) -> list[str]:
+    return [
+        a["author"]["display_name"]
+        for a in work.get("authorships", [])
+        if (a.get("author") or {}).get("display_name")
+    ]
+
+
+def render_red_bar_chart(top15_df: pd.DataFrame) -> None:
     try:
         import altair as alt
 
@@ -126,7 +203,7 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
         st.bar_chart(series, color="#dc2626")
 
 
-def normalize_uploaded_csv(uploaded_file, author_query: str):
+def normalize_uploaded_csv(uploaded_file, author_query: str) -> pd.DataFrame:
     ext_df = pd.read_csv(uploaded_file)
     if ext_df.empty:
         return pd.DataFrame()
@@ -151,7 +228,7 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
         raw_name = str(r.get(author_col) or "").strip()
         if not raw_name:
             continue
-        is_self = author_norm and author_norm in raw_name.lower()
+        is_self = bool(author_norm and author_norm in raw_name.lower())
         rows_out.append({
             "Atıf Veren Yazar": raw_name,
             "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
@@ -161,10 +238,39 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
     return pd.DataFrame(rows_out).drop_duplicates()
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
+def build_edge_csv_bytes(edge_rows: list[dict]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES)
+    writer.writeheader()
+    writer.writerows(edge_rows)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def format_institution(author_obj: dict) -> str:
+    affs = author_obj.get("affiliations") or []
+    if affs:
+        inst = (affs[0].get("institution") or {}).get("display_name")
+        if inst:
+            return inst
+    last_inst = (author_obj.get("last_known_institutions") or [])
+    if last_inst:
+        return last_inst[0].get("display_name") or ""
+    return ""
+
+
+st.title("OpenAlex Akademisyen Atıf İnceleyici")
+st.caption("kuantum kulr atıf analizi — Profil doğrulama, yazar×makale tablosu ve satır bazlı CSV")
+
+col_q1, col_q2 = st.columns([2, 1])
+with col_q1:
+    author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
+with col_q2:
+    affiliation_query = st.text_input("Kurum / Affiliation (opsiyonel)", value="")
+
 max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 1000, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
+include_titles_scope = st.checkbox("Sabit TITLES listesi için ek satır bazlı eşleşme CSV üret", value=False)
 
 with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
     scholar_total = st.number_input(
@@ -179,22 +285,29 @@ with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İste
     )
 
 if author_query.strip():
-    authors = search_authors(author_query)
+    authors = search_authors(author_query, affiliation_query)
     if not authors:
         st.warning("Yazar bulunamadı.")
         st.stop()
 
-    options = {
-        f"{a['display_name']} ({a.get('works_count', 0)} eser)": a["id"].split("/")[-1]
-        for a in authors
-    }
-    selected_label = st.selectbox("Profil seçin", list(options.keys()))
-    author_id = options[selected_label]
+    option_to_id = {}
+    labels = []
+    for a in authors:
+        aid = short_id(a.get("id", ""))
+        inst = format_institution(a)
+        inst_part = f" — {inst}" if inst else ""
+        label = f"{a.get('display_name', '')}{inst_part} ({a.get('works_count', 0)} eser | {aid})"
+        labels.append(label)
+        option_to_id[label] = aid
+
+    selected_label = st.selectbox("Profil seçin (aynı isimli kişileri ayırmak için)", labels)
+    author_id = option_to_id[selected_label]
 
     with st.spinner("Yazar eserleri çekiliyor..."):
         author_works = fetch_author_works(author_id, max_works)
 
-    work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
+    works_by_id = {short_id(w.get("id", "")): w for w in author_works if w.get("id")}
+    work_ids = list(works_by_id.keys())
     if not work_ids:
         st.info("Bu yazar için eser kaydı bulunamadı.")
         st.stop()
@@ -202,7 +315,7 @@ if author_query.strip():
     coauthors = set()
     for w in author_works:
         for auth in w.get("authorships", []):
-            aid = ((auth.get("author") or {}).get("id") or "").split("/")[-1]
+            aid = short_id((auth.get("author") or {}).get("id", ""))
             if aid and aid != author_id:
                 coauthors.add(aid)
 
@@ -211,22 +324,28 @@ if author_query.strip():
     status = st.empty()
 
     rows = []
+    edge_rows = []
     citing_work_ids = set()
+    seen_edges = set()
 
     for idx, chunk in enumerate(chunks, start=1):
         status.text(f"Atıf grupları taranıyor: {idx} / {len(chunks)}")
         citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk)
+        chunk_set = set(chunk)
 
         for w in citing_works:
-            wid = (w.get("id") or "").split("/")[-1]
+            wid = short_id(w.get("id", ""))
             if wid:
                 citing_work_ids.add(wid)
             w_title = w.get("title") or ""
             year = w.get("publication_year") or ""
+            w_authors_list = extract_author_names(w)
+            w_authors_str = "; ".join(w_authors_list)
+
             for auth in w.get("authorships", []):
                 a_info = auth.get("author") or {}
                 name = a_info.get("display_name")
-                aid = (a_info.get("id") or "").split("/")[-1]
+                aid = short_id(a_info.get("id", ""))
                 if name:
                     rows.append({
                         "Atıf Veren Yazar": name,
@@ -235,21 +354,83 @@ if author_query.strip():
                         "Yıl": year,
                         "Atıf Veren Makale": w_title,
                     })
+
+            referenced = {short_id(r) for r in w.get("referenced_works", [])}
+            for dst_id in chunk_set & referenced:
+                scope = "internal_citing" if wid in works_by_id else "external_citing"
+                key = (scope, wid, dst_id)
+                if key in seen_edges:
+                    continue
+                seen_edges.add(key)
+                dst_work = works_by_id.get(dst_id, {})
+                edge_rows.append({
+                    "citation_scope": scope,
+                    "citing_work_title": w_title,
+                    "citing_authors": w_authors_str,
+                    "citing_work_id": wid,
+                    "citing_year": year,
+                    "cited_work_title": dst_work.get("title") or "",
+                    "cited_authors": "; ".join(extract_author_names(dst_work)),
+                    "cited_work_id": dst_id,
+                    "cited_year": dst_work.get("publication_year") or "",
+                })
         progress.progress(idx / len(chunks))
 
     status.empty()
+
+    if include_titles_scope:
+        title_works = {}
+        for t in TITLES:
+            tw = search_work_by_title(t)
+            if tw and tw.get("id"):
+                title_works[short_id(tw["id"])] = tw
+            time.sleep(0.1)
+        for src_id, src_work in title_works.items():
+            for ref_id in src_work.get("referenced_works", []):
+                dst_id = short_id(ref_id)
+                if dst_id not in title_works:
+                    continue
+                dst_work = title_works[dst_id]
+                src_authors = extract_author_names(src_work)
+                dst_authors = extract_author_names(dst_work)
+                scope = "internal_self" if set(src_authors) & set(dst_authors) else "internal_cross"
+                key = (scope, src_id, dst_id)
+                if key in seen_edges:
+                    continue
+                seen_edges.add(key)
+                edge_rows.append({
+                    "citation_scope": scope,
+                    "citing_work_title": src_work.get("title") or "",
+                    "citing_authors": "; ".join(src_authors),
+                    "citing_work_id": src_id,
+                    "citing_year": src_work.get("publication_year") or "",
+                    "cited_work_title": dst_work.get("title") or "",
+                    "cited_authors": "; ".join(dst_authors),
+                    "cited_work_id": dst_id,
+                    "cited_year": dst_work.get("publication_year") or "",
+                })
 
     if rows:
         df = pd.DataFrame(rows)
         st.subheader("Atıf Verenler (OpenAlex — İsim İsim)")
         st.dataframe(df, use_container_width=True)
 
-        st.download_button(
-            "OpenAlex CSV Olarak İndir",
-            data=df.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"{author_id}_openalex_atif_verenler.csv",
-            mime="text/csv",
-        )
+        dl1, dl2 = st.columns(2)
+        with dl1:
+            st.download_button(
+                "OpenAlex CSV Olarak İndir",
+                data=df.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"{author_id}_openalex_atif_verenler.csv",
+                mime="text/csv",
+            )
+        with dl2:
+            if edge_rows:
+                st.download_button(
+                    "Satır Bazlı Eşleşme CSV İndir",
+                    data=build_edge_csv_bytes(edge_rows),
+                    file_name=f"{author_id}_atif_eslesmeleri.csv",
+                    mime="text/csv",
+                )
 
         external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
         if not external_df.empty:
@@ -272,6 +453,7 @@ if author_query.strip():
 
             summary_row = {
                 "Kaynak": "OpenAlex",
+                "Seçilen Profil ID": author_id,
                 "İncelenen Eser": len(work_ids),
                 "Atıf Veren Makale": len(citing_work_ids),
                 "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
