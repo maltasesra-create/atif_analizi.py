@@ -34,20 +34,19 @@ TITLES = [
 HEADERS = {"User-Agent": "mailto:research-check@example.org"}
 
 CSV_FIELDNAMES = [
-    "citation_scope",      # internal_cross | internal_self | external_citing | no_internal_match
-    "citing_work_title",   # Atıf YAPAN makale başlığı
-    "citing_authors",      # Atıf YAPAN yazar(lar)
-    "citing_work_id",      # Atıf YAPAN OpenAlex ID
-    "citing_year",         # Atıf YAPAN yıl
-    "cited_work_title",    # Atıf ALAN (hedef) makale başlığı
-    "cited_authors",       # Atıf ALAN yazar(lar)
-    "cited_work_id",       # Atıf ALAN OpenAlex ID
-    "cited_year",          # Atıf ALAN yıl
+    "citation_scope",
+    "citing_work_title",
+    "citing_authors",
+    "citing_work_id",
+    "citing_year",
+    "cited_work_title",
+    "cited_authors",
+    "cited_work_id",
+    "cited_year",
 ]
 
 
 def inject_analytics() -> None:
-    """Streamlit Secrets içindeki ANALYTICS_HTML bloğunu sayfaya enjekte eder."""
     if st is None or components is None:
         return
     try:
@@ -62,6 +61,10 @@ def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def short_openalex_id(wid: str) -> str:
+    return (wid or "").rstrip("/").split("/")[-1]
 
 
 def search_work(title: str):
@@ -80,20 +83,14 @@ def extract_authors(work: dict) -> list[str]:
     ]
 
 
-def short_openalex_id(wid: str) -> str:
-    return (wid or "").rstrip("/").split("/")[-1]
-
-
 def fetch_citing_works(openalex_id: str, max_results: int = 50) -> list[dict]:
-    """Hedef makaleye OpenAlex'te atıf yapan yayınları tek tek döner."""
     sid = short_openalex_id(openalex_id)
     if not sid:
         return []
-    per_page = min(50, max_results)
     url = (
         f"https://api.openalex.org/works"
         f"?filter=cites:{urllib.parse.quote(sid)}"
-        f"&per-page={per_page}&page=1"
+        f"&per-page={min(50, max_results)}&page=1"
     )
     try:
         data = fetch_json(url)
@@ -117,9 +114,7 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
     pair_counts = Counter()
     self_citations = Counter()
     rows = []
-    targets_with_internal_row = set()
 
-    # 1) Liste içi atıflar: kim -> kime (her çift ayrı satır)
     for src_id, src_work in works_by_id.items():
         src_authors = extract_authors(src_work)
         src_title = src_work.get("title") or ""
@@ -135,9 +130,7 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
             dst_year = dst_work.get("publication_year") or ""
             dst_authors_str = "; ".join(dst_authors)
 
-            is_self = bool(set(src_authors) & set(dst_authors))
-            scope = "internal_self" if is_self else "internal_cross"
-
+            scope = "internal_self" if set(src_authors) & set(dst_authors) else "internal_cross"
             for sa in src_authors:
                 for da in dst_authors:
                     if sa == da:
@@ -158,9 +151,7 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
                     "cited_year": dst_year,
                 }
             )
-            targets_with_internal_row.add(dst_id)
 
-    # 2) Dışarıdan atıf alan yayınlar (her atıf yapan makale ayrı satır)
     if include_external:
         for dst_id, dst_work in works_by_id.items():
             dst_authors = extract_authors(dst_work)
@@ -168,11 +159,10 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
             dst_year = dst_work.get("publication_year") or ""
             dst_authors_str = "; ".join(dst_authors)
 
-            citing_works = fetch_citing_works(dst_id, max_results=50)
-            for cw in citing_works:
+            for cw in fetch_citing_works(dst_id, max_results=50):
                 cw_id = cw.get("id") or ""
                 if cw_id in works_by_id:
-                    continue  # Liste içi zaten yukarıda eklendi
+                    continue
                 rows.append(
                     {
                         "citation_scope": "external_citing",
@@ -188,7 +178,6 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
                 )
             time.sleep(0.1)
 
-    # 3) Hiç satır üretmemiş eşleşen makaleler de kaybolmasın
     present_cited_ids = {r["cited_work_id"] for r in rows}
     for wid, w in works_by_id.items():
         if short_openalex_id(wid) not in present_cited_ids:
@@ -221,16 +210,16 @@ def main() -> None:
     inject_analytics()
 
     if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
-        st.title("kuantum kulr Atıf Analizi")
+        st.title("Atıf Analizi")
         include_external = st.checkbox(
             "Dışarıdan atıf yapan makaleleri de ayrı satır olarak ekle",
             value=True,
         )
         if st.button("OpenAlex Atıf Analizini Çalıştır"):
-            works_by_id, title_to_id, pair_counts, self_citations, rows = (
-                run_citation_analysis(TITLES, include_external=include_external)
+            works_by_id, title_to_id, pair_counts, self_citations, rows = run_citation_analysis(
+                TITLES, include_external=include_external
             )
-            st.session_state["kuantum_kulr_rows"] = {
+            st.session_state["citation_analysis_rows"] = {
                 "matched_count": len(works_by_id),
                 "unmatched_titles": [t for t in TITLES if t not in title_to_id],
                 "pair_counts": pair_counts,
@@ -238,7 +227,7 @@ def main() -> None:
                 "rows": rows,
             }
 
-        data = st.session_state.get("kuantum_kulr_rows")
+        data = st.session_state.get("citation_analysis_rows")
         if data:
             st.subheader("Liste İçi Yazar -> Yazar Atıfları")
             st.table(
@@ -254,28 +243,24 @@ def main() -> None:
                     for a, c in data["self_citations"].most_common()
                 ]
             )
-
             st.subheader("Hangi Makale Hangisine Atıf Yapmış? (Satır Bazlı CSV)")
             st.dataframe(data["rows"], use_container_width=True)
             st.download_button(
                 label="Atıf Eşleşmelerini CSV İndir",
                 data=records_to_csv_bytes(data["rows"]),
-                file_name="kuantum_kulr_atif_eslesmeleri.csv",
+                file_name="atif_eslesmeleri.csv",
                 mime="text/csv",
             )
-
             if data["unmatched_titles"]:
                 with st.expander("Eşleşmeyen Başlıklar"):
                     for t in data["unmatched_titles"]:
                         st.write(f"- {t}")
         return
 
-    _, _, pair_counts, self_citations, rows = run_citation_analysis(
-        TITLES, include_external=True
-    )
-    with open("kuantum_kulr_atif_eslesmeleri.csv", "wb") as f:
+    _, _, pair_counts, self_citations, rows = run_citation_analysis(TITLES, include_external=True)
+    with open("atif_eslesmeleri.csv", "wb") as f:
         f.write(records_to_csv_bytes(rows))
-    print(f"Toplam satır: {len(rows)} -> kuantum_kulr_atif_eslesmeleri.csv")
+    print(f"Toplam satır: {len(rows)} -> atif_eslesmeleri.csv")
 
 
 if __name__ == "__main__":
