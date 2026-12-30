@@ -1,30 +1,41 @@
-import csv
-import io
+from collections import Counter
 import json
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
-import streamlit as st
-import streamlit.components.v1 as components
+try:
+    import streamlit as st
+    import streamlit.components.v1 as components
+except ImportError:
+    st = None
+    components = None
+
+TITLES = [
+    "Low-Carbon Economic Growth and Bio-Renewable Energy Efficiency in Top High-Income European Union (EU) Countries: Role of Bank-Based Financial Development",
+    "The Nexus Between Green Finance, Green Energy, Green Technology, and Fintech: A Pathway to Sustainable Development",
+    "The Anticancer Effect of Curcumin and Piperine Combination in Non-Small Cell Lung Cancer Cells",
+    "Impar ganglion block for patients with persistent posttraumatic coccydynia",
+    "Can the Systemic Immune-Inflammation Index Predict the Risk of Postoperative Atrial Fibrillation in Patients with Low Ejection Fraction Undergoing Coronary Artery Bypass Grafting?",
+    "Yapay Zekâ Sohbet Robotunun Yenilik Hizmet Kalitesinin Ölçülmesi: E-Ticaret, Sağlık ve Gastronomi Platformlarının Kıyaslanması",
+    "Comparison of computed tomography texture analysis findings of ground glass opacities detected in coronavirus disease 2019 and other viral pneumonias",
+    "The Effect of Electromagnetic Field Exposure on Fetal Development",
+    "Evaluation of UCA1/miR-138/CDK6 Network in the Patients with Laryngeal Squamous Cell Carcinoma",
+    "The Use of Propofol to Induce Anesthesia can Mitigate the Oxidative Stress Created by Laparoscopic Cholecystectomy, but not Thiopental",
+    "Factors Related to Middle-Long-Term Mortality in Acute Kidney Injury",
+    "Apigenin-7-Glucoside Attenuates Hydrogen Peroxide-Induced Oxidative Stress and Neuronal Death in SH-SY5Y Cells Via Activation of Antioxidant Enzymes System and Inhibition of Caspases Genes Expression",
+    "Preliminary design and analysis of an afterburner module",
+    "The Role of Online Communication Platforms in Maintaining Social Connectedness When Face-to-face Communication is Restricted",
+    "Is Acteoside Effects on Colon Cancer Stem Cells Via Inflamation or Apoptosis?",
+]
 
 HEADERS = {"User-Agent": "mailto:research-check@example.org"}
 
-CSV_FIELDNAMES = [
-    "citation_scope",
-    "citing_work_title",
-    "citing_authors",
-    "citing_work_id",
-    "citing_year",
-    "cited_work_title",
-    "cited_authors",
-    "cited_work_id",
-    "cited_year",
-]
-
 
 def inject_analytics() -> None:
+    """Streamlit Secrets içindeki ANALYTICS_HTML bloğunu sayfaya enjekte eder."""
+    if st is None or components is None:
+        return
     try:
         analytics_html = st.secrets.get("ANALYTICS_HTML", "")
     except Exception:
@@ -35,255 +46,97 @@ def inject_analytics() -> None:
 
 def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=HEADERS)
-    for attempt in range(2):
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429 and attempt == 0:
-                time.sleep(2)
-                continue
-            return {}
-        except Exception:
-            return {}
-    return {}
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
-def short_id(openalex_id: str) -> str:
-    return (openalex_id or "").rstrip("/").split("/")[-1]
-
-
-def extract_authors(work: dict) -> list[str]:
-    names = []
-    for auth in work.get("authorships", []):
-        author = auth.get("author") or {}
-        name = author.get("display_name")
-        if name:
-            names.append(name)
-    return names
-
-
-def find_author_id(author_name: str) -> str | None:
-    q = urllib.parse.quote(author_name.strip())
-    url = f"https://api.openalex.org/authors?search={q}&per-page=1"
+def search_work(title: str):
+    q = urllib.parse.quote(title)
+    url = f"https://api.openalex.org/works?search={q}&per-page=1"
     data = fetch_json(url)
     results = data.get("results", [])
-    if not results:
-        return None
-    return short_id(results[0].get("id", ""))
+    return results[0] if results else None
 
 
-def fetch_author_works(author_name: str, max_works: int) -> list[dict]:
-    author_id = find_author_id(author_name)
-    works = []
-    page = 1
-    per_page = 200
+def get_work_by_id(openalex_id: str):
+    short_id = openalex_id.rstrip("/").split("/")[-1]
+    url = f"https://api.openalex.org/works/{short_id}"
+    return fetch_json(url)
 
-    while len(works) < max_works:
-        if author_id:
-            url = (
-                "https://api.openalex.org/works"
-                f"?filter=author.id:{urllib.parse.quote(author_id)}"
-                f"&per-page={per_page}&page={page}"
-            )
-        else:
-            url = (
-                "https://api.openalex.org/works"
-                f"?search={urllib.parse.quote(author_name)}"
-                f"&per-page={per_page}&page={page}"
-            )
-        data = fetch_json(url)
-        results = data.get("results", [])
-        if not results:
-            break
-        works.extend(results)
-        if len(results) < per_page:
-            break
-        page += 1
+
+def run_citation_analysis(titles: list[str]):
+    works_by_id = {}
+    title_to_id = {}
+
+    for t in titles:
+        w = search_work(t)
+        if w:
+            wid = w["id"]
+            works_by_id[wid] = w
+            title_to_id[t] = wid
         time.sleep(0.15)
 
-    return works[:max_works]
+    pair_counts = Counter()
+    self_citations = Counter()
 
-
-def fetch_citing_works_for_group(work_ids: list[str], page_limit: int) -> list[tuple[str, dict]]:
-    pairs = []
-    joined = "|".join(short_id(wid) for wid in work_ids if wid)
-    if not joined:
-        return pairs
-
-    for page in range(1, page_limit + 1):
-        url = (
-            "https://api.openalex.org/works"
-            f"?filter=cites:{urllib.parse.quote(joined)}"
-            f"&per-page=200&page={page}"
-        )
-        data = fetch_json(url)
-        results = data.get("results", [])
-        if not results:
-            break
-        for cw in results:
-            referenced = {short_id(r) for r in cw.get("referenced_works", [])}
-            matched_targets = [short_id(wid) for wid in work_ids if short_id(wid) in referenced]
-            for tid in matched_targets:
-                pairs.append((tid, cw))
-        if len(results) < 200:
-            break
-        time.sleep(0.15)
-
-    return pairs
-
-
-def build_citation_rows(author_name: str, max_works: int, group_size: int, page_limit: int):
-    works = fetch_author_works(author_name, max_works=max_works)
-    works_by_id = {short_id(w.get("id", "")): w for w in works if w.get("id")}
-    work_ids = list(works_by_id.keys())
-
-    rows = []
-    seen_pairs = set()
-
-    # 1) Akademisyenin kendi eserleri arasındaki liste içi atıflar
     for src_id, src_work in works_by_id.items():
-        src_authors = extract_authors(src_work)
-        src_title = src_work.get("title") or ""
-        src_year = src_work.get("publication_year") or ""
-        src_authors_str = "; ".join(src_authors)
+        src_authors = [
+            a["author"]["display_name"]
+            for a in src_work.get("authorships", [])
+            if a.get("author")
+        ]
+        ref_ids = src_work.get("referenced_works", [])
 
-        for ref_id in src_work.get("referenced_works", []):
-            dst_id = short_id(ref_id)
-            if dst_id not in works_by_id:
-                continue
-            dst_work = works_by_id[dst_id]
-            dst_authors = extract_authors(dst_work)
-            scope = "internal_self" if set(src_authors) & set(dst_authors) else "internal_cross"
-            key = (scope, src_id, dst_id)
-            if key in seen_pairs:
-                continue
-            seen_pairs.add(key)
-            rows.append(
-                {
-                    "citation_scope": scope,
-                    "citing_work_title": src_title,
-                    "citing_authors": src_authors_str,
-                    "citing_work_id": src_id,
-                    "citing_year": src_year,
-                    "cited_work_title": dst_work.get("title") or "",
-                    "cited_authors": "; ".join(dst_authors),
-                    "cited_work_id": dst_id,
-                    "cited_year": dst_work.get("publication_year") or "",
-                }
-            )
+        # 1) Doğrudan bu listedeki makalelere verilen atıflar
+        for dst_id in ref_ids:
+            if dst_id in works_by_id:
+                dst_authors = [
+                    a["author"]["display_name"]
+                    for a in works_by_id[dst_id].get("authorships", [])
+                    if a.get("author")
+                ]
+                for sa in src_authors:
+                    for da in dst_authors:
+                        if sa == da:
+                            self_citations[sa] += 1
+                        else:
+                            pair_counts[(sa, da)] += 1
 
-    # 2) Gruplar halinde atıf alan eserlere gelen dış atıflar
-    for i in range(0, len(work_ids), group_size):
-        chunk = work_ids[i : i + group_size]
-        for dst_id, cw in fetch_citing_works_for_group(chunk, page_limit=page_limit):
-            cw_id = short_id(cw.get("id", ""))
-            if cw_id == dst_id:
-                continue
-            scope = "internal_citing" if cw_id in works_by_id else "external_citing"
-            key = (scope, cw_id, dst_id)
-            if key in seen_pairs:
-                continue
-            seen_pairs.add(key)
-            dst_work = works_by_id.get(dst_id, {})
-            rows.append(
-                {
-                    "citation_scope": scope,
-                    "citing_work_title": cw.get("title") or "",
-                    "citing_authors": "; ".join(extract_authors(cw)),
-                    "citing_work_id": cw_id,
-                    "citing_year": cw.get("publication_year") or "",
-                    "cited_work_title": dst_work.get("title") or "",
-                    "cited_authors": "; ".join(extract_authors(dst_work)),
-                    "cited_work_id": dst_id,
-                    "cited_year": dst_work.get("publication_year") or "",
-                }
-            )
-        time.sleep(0.1)
-
-    # 3) Hiç satır üretmemiş eserler de CSV'de yer alsın
-    present_cited = {r["cited_work_id"] for r in rows}
-    for wid, w in works_by_id.items():
-        if wid not in present_cited:
-            rows.append(
-                {
-                    "citation_scope": "no_citation_found",
-                    "citing_work_title": "",
-                    "citing_authors": "",
-                    "citing_work_id": "",
-                    "citing_year": "",
-                    "cited_work_title": w.get("title") or "",
-                    "cited_authors": "; ".join(extract_authors(w)),
-                    "cited_work_id": wid,
-                    "cited_year": w.get("publication_year") or "",
-                }
-            )
-
-    return works_by_id, rows
-
-
-def records_to_csv_bytes(rows: list[dict]) -> bytes:
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES)
-    writer.writeheader()
-    writer.writerows(rows)
-    return buf.getvalue().encode("utf-8-sig")
+    return works_by_id, title_to_id, pair_counts, self_citations
 
 
 def main() -> None:
-    st.set_page_config(page_title="OpenAlex Akademisyen Atıf İnceleyici", layout="centered")
     inject_analytics()
 
-    st.title("OpenAlex Akademisyen Atıf İnceleyici")
-
-    author_name = st.text_input("Akademisyen adı yazın", value="Nuraniye eruygur")
-    max_works = st.slider(
-        "İncelenecek maksimum eser (1000'e kadar)",
-        min_value=10,
-        max_value=1000,
-        value=940,
-        step=10,
-    )
-    group_size = st.selectbox(
-        "Grup başına eser ID sayısı",
-        options=[20, 40, 50, 100],
-        index=1,
-    )
-    page_limit = st.slider(
-        "Grup başına sayfa limiti (x200 atıf veren makale)",
-        min_value=1,
-        max_value=10,
-        value=2,
-    )
-
-    if st.button("Analizi Başlat", type="primary"):
-        if not author_name.strip():
-            st.warning("Lütfen bir akademisyen adı girin.")
-            return
-        with st.spinner("OpenAlex atıf verileri çekiliyor..."):
-            works_by_id, rows = build_citation_rows(
-                author_name=author_name,
-                max_works=max_works,
-                group_size=group_size,
-                page_limit=page_limit,
+    if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
+        st.title("kuantum kulr Atıf Analizi")
+        if st.button("OpenAlex Atıf Analizini Çalıştır"):
+            _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+            st.subheader("Liste İçi Yazar -> Yazar Atıfları")
+            st.table(
+                [
+                    {"Kaynak Yazar": src_a, "Hedef Yazar": dst_a, "Atıf": cnt}
+                    for (src_a, dst_a), cnt in pair_counts.most_common()
+                ]
             )
-            st.session_state["akademisyen_atif_sonuc"] = {
-                "author_name": author_name,
-                "works_count": len(works_by_id),
-                "rows": rows,
-            }
+            st.subheader("Öz-Atıf (Aynı Yazar) Sayıları")
+            st.table(
+                [
+                    {"Yazar": author, "Öz-Atıf": cnt}
+                    for author, cnt in self_citations.most_common()
+                ]
+            )
+        return
 
-    result = st.session_state.get("akademisyen_atif_sonuc")
-    if result:
-        rows = result["rows"]
-        st.success(f"İncelenen eser sayısı: {result['works_count']} | Atıf satırı: {len(rows)}")
-        st.dataframe(rows, use_container_width=True)
-        st.download_button(
-            label="Atıf Listesini CSV İndir",
-            data=records_to_csv_bytes(rows),
-            file_name="akademisyen_atif_listesi.csv",
-            mime="text/csv",
-        )
+    _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+
+    print("=== LİSTE İÇİ YAZAR -> YAZAR ATIFLARI ===")
+    for (src_a, dst_a), cnt in pair_counts.most_common():
+        print(f"{src_a}  --->  {dst_a}  ({cnt})")
+
+    print("\n=== ÖZ-ATIF (AYNI YAZAR) SAYILARI ===")
+    for author, cnt in self_citations.most_common():
+        print(f"{author}: {cnt}")
 
 
 if __name__ == "__main__":
