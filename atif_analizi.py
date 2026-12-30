@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -59,8 +60,18 @@ def inject_analytics() -> None:
 
 def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt == 0:
+                time.sleep(2)
+                continue
+            return {}
+        except Exception:
+            return {}
+    return {}
 
 
 def short_openalex_id(wid: str) -> str:
@@ -92,16 +103,47 @@ def fetch_citing_works(openalex_id: str, max_results: int = 50) -> list[dict]:
         f"?filter=cites:{urllib.parse.quote(sid)}"
         f"&per-page={min(50, max_results)}&page=1"
     )
-    try:
-        data = fetch_json(url)
-    except Exception:
-        return []
+    data = fetch_json(url)
     return data.get("results", [])[:max_results]
 
 
-def run_citation_analysis(titles: list[str], include_external: bool = True):
+def fetch_author_works(author_name: str, max_works: int = 1000) -> list[dict]:
+    name = (author_name or "").strip()
+    if not name:
+        return []
+    works = []
+    per_page = 200
+    max_pages = max(1, (max_works + per_page - 1) // per_page)
+    for page in range(1, max_pages + 1):
+        url = (
+            "https://api.openalex.org/works"
+            f"?search={urllib.parse.quote(name)}"
+            f"&per-page={per_page}&page={page}"
+        )
+        data = fetch_json(url)
+        results = data.get("results", [])
+        if not results:
+            break
+        works.extend(results)
+        if len(works) >= max_works or len(results) < per_page:
+            break
+        time.sleep(0.15)
+    return works[:max_works]
+
+
+def run_citation_analysis(
+    titles: list[str],
+    include_external: bool = True,
+    external_limit: int = 50,
+    seed_works: list[dict] | None = None,
+):
     works_by_id = {}
     title_to_id = {}
+
+    for w in seed_works or []:
+        wid = w.get("id")
+        if wid:
+            works_by_id[wid] = w
 
     for t in titles:
         w = search_work(t)
@@ -159,7 +201,7 @@ def run_citation_analysis(titles: list[str], include_external: bool = True):
             dst_year = dst_work.get("publication_year") or ""
             dst_authors_str = "; ".join(dst_authors)
 
-            for cw in fetch_citing_works(dst_id, max_results=50):
+            for cw in fetch_citing_works(dst_id, max_results=external_limit):
                 cw_id = cw.get("id") or ""
                 if cw_id in works_by_id:
                     continue
@@ -210,22 +252,50 @@ def main() -> None:
     inject_analytics()
 
     if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
-        st.title("Atıf Analizi")
+        st.title("OpenAlex Akademisyen Atıf İnceleyici")
+        st.caption("kuantum kulr Atıf Analizi — Liste içi ve dış atıf CSV çıktısı")
+
+        author_name = st.text_input("Akademisyen adı yazın", value="Nuraniye eruygur")[cite: 3]
+        max_works = st.slider(
+            "İncelenecek maksimum eser (1000'e kadar)",
+            min_value=10,
+            max_value=1000,
+            value=940,
+            step=10,
+        )[cite: 3]
+        group_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50, 100], index=1)[cite: 3]
+        page_limit = st.slider(
+            "Grup başına sayfa limiti (x200 atıf veren makale)",
+            min_value=1,
+            max_value=10,
+            value=2,
+        )[cite: 3]
+
+        include_titles = st.checkbox("Sabit TITLES listesini de analize dahil et", value=True)
         include_external = st.checkbox(
             "Dışarıdan atıf yapan makaleleri de ayrı satır olarak ekle",
             value=True,
         )
-        if st.button("OpenAlex Atıf Analizini Çalıştır"):
-            works_by_id, title_to_id, pair_counts, self_citations, rows = run_citation_analysis(
-                TITLES, include_external=include_external
-            )
-            st.session_state["citation_analysis_rows"] = {
-                "matched_count": len(works_by_id),
-                "unmatched_titles": [t for t in TITLES if t not in title_to_id],
-                "pair_counts": pair_counts,
-                "self_citations": self_citations,
-                "rows": rows,
-            }
+
+        if st.button("OpenAlex Atıf Analizini Çalıştır", type="primary"):
+            with st.spinner("OpenAlex verileri çekiliyor..."):
+                seed_works = fetch_author_works(author_name, max_works=max_works)
+                active_titles = TITLES if include_titles else []
+                external_limit = min(200, group_size * page_limit)
+                works_by_id, title_to_id, pair_counts, self_citations, rows = run_citation_analysis(
+                    active_titles,
+                    include_external=include_external,
+                    external_limit=external_limit,
+                    seed_works=seed_works,
+                )
+                st.session_state["citation_analysis_rows"] = {
+                    "author_name": author_name,
+                    "matched_count": len(works_by_id),
+                    "unmatched_titles": [t for t in active_titles if t not in title_to_id],
+                    "pair_counts": pair_counts,
+                    "self_citations": self_citations,
+                    "rows": rows,
+                }
 
         data = st.session_state.get("citation_analysis_rows")
         if data:
