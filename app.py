@@ -48,7 +48,6 @@ if author_query.strip():
         st.info("Bu yazar için eser kaydı bulunamadı.")
         st.stop()
 
-    # Seçili yazarın eserlerinde birlikte yer aldığı ortak yazar ID'leri
     coauthors = set()
     for w in author_works:
         for auth in w.get("authorships", []):
@@ -66,4 +65,64 @@ if author_query.strip():
             params={
                 "filter": f"cites:{chunk}",
                 "per-page": max_citing,
-                "select": "id,title,publication_year,auth
+                "select": "id,title,publication_year,authorships",
+            },
+            headers=HEADERS,
+            timeout=25,
+        )
+        if citing_r.status_code != 200:
+            st.warning(f"API yanıt kodu: {citing_r.status_code}")
+            continue
+
+        for w in citing_r.json().get("results", []):
+            wid = (w.get("id") or "").split("/")[-1]
+            if wid:
+                citing_work_ids.add(wid)
+            w_title = w.get("title") or ""
+            year = w.get("publication_year") or ""
+            for auth in w.get("authorships", []):
+                a_info = auth.get("author") or {}
+                name = a_info.get("display_name")
+                aid = (a_info.get("id") or "").split("/")[-1]
+                if name:
+                    rows.append({
+                        "Atıf Veren Yazar": name,
+                        "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
+                        "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
+                        "Yıl": year,
+                        "Atıf Veren Makale": w_title,
+                    })
+
+    if rows:
+        df = pd.DataFrame(rows)
+        st.subheader("Atıf Verenler (İsim İsim)")
+        st.dataframe(df, use_container_width=True)
+
+        st.download_button(
+            "CSV Olarak İndir",
+            data=df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{author_id}_atif_verenler.csv",
+            mime="text/csv",
+        )
+
+        external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
+        if not external_df.empty:
+            counts = external_df["Atıf Veren Yazar"].value_counts()
+            top15 = counts.head(15)
+            other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
+
+            st.subheader("En Çok Atıf Veren Yazarlar (Öz-Atıf Hariç)")
+            st.bar_chart(top15)
+
+            summary_df = pd.DataFrame([{
+                "İncelenen Eser": len(work_ids),
+                "Atıf Veren Makale": len(citing_work_ids),
+                "Dış Atıf Satırı": len(external_df),
+                "Eşsiz Dış Yazar": int(counts.shape[0]),
+                "İlk 15 Dışı Satır Toplamı": other_total,
+                "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
+            }])
+            st.subheader("Özet Satırı")
+            st.dataframe(summary_df, use_container_width=True)
+    else:
+        st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi (kaynakça indeksi eksik olabilir).")
