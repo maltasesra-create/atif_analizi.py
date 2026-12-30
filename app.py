@@ -1,3 +1,4 @@
+import time
 import requests
 import pandas as pd
 import streamlit as st
@@ -7,18 +8,86 @@ st.title("OpenAlex Akademisyen Atıf İnceleyici")
 
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 
-author_query = st.text_input("Akademisyen adı yazın", value="Serkan Erdemir")
-max_works = st.slider("İncelenecek yazar eseri", 5, 40, 20)
-max_citing = st.slider("Grup başına atıf veren makale", 10, 100, 50)
 
-if author_query.strip():
+@st.cache_data(ttl=3600, show_spinner=False)
+def search_authors(query: str):
     r = requests.get(
         "https://api.openalex.org/authors",
-        params={"search": author_query.strip(), "per-page": 5},
+        params={"search": query.strip(), "per-page": 5},
         headers=HEADERS,
         timeout=20,
     )
-    authors = r.json().get("results", [])
+    r.raise_for_status()
+    return r.json().get("results", [])
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_author_works(author_id: str, max_works: int):
+    works = []
+    cursor = "*"
+    while len(works) < max_works and cursor:
+        page_size = min(200, max_works - len(works))
+        r = requests.get(
+            "https://api.openalex.org/works",
+            params={
+                "filter": f"author.id:{author_id}",
+                "sort": "cited_by_count:desc",
+                "per-page": page_size,
+                "cursor": cursor,
+                "select": "id,title,publication_year,cited_by_count,authorships",
+            },
+            headers=HEADERS,
+            timeout=30,
+        )
+        r.raise_for_status()
+        data = r.json()
+        batch = data.get("results", [])
+        if not batch:
+            break
+        works.extend(batch)
+        cursor = (data.get("meta") or {}).get("next_cursor")
+    return works
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
+    results = []
+    cursor = "*"
+    pages = 0
+    chunk_filter = "|".join(chunk_ids)
+
+    while cursor and pages < max_pages_per_chunk:
+        r = requests.get(
+            "https://api.openalex.org/works",
+            params={
+                "filter": f"cites:{chunk_filter}",
+                "per-page": 200,
+                "cursor": cursor,
+                "select": "id,title,publication_year,authorships",
+            },
+            headers=HEADERS,
+            timeout=30,
+        )
+        if r.status_code != 200:
+            break
+        data = r.json()
+        batch = data.get("results", [])
+        if not batch:
+            break
+        results.extend(batch)
+        cursor = (data.get("meta") or {}).get("next_cursor")
+        pages += 1
+        time.sleep(0.15)
+    return results
+
+
+author_query = st.text_input("Akademisyen adı yazın", value="Serkan Erdemir")
+max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
+chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
+max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
+
+if author_query.strip():
+    authors = search_authors(author_query)
     if not authors:
         st.warning("Yazar bulunamadı.")
         st.stop()
@@ -30,20 +99,10 @@ if author_query.strip():
     selected_label = st.selectbox("Profil seçin", list(options.keys()))
     author_id = options[selected_label]
 
-    works_r = requests.get(
-        "https://api.openalex.org/works",
-        params={
-            "filter": f"author.id:{author_id}",
-            "sort": "cited_by_count:desc",
-            "per-page": max_works,
-            "select": "id,title,publication_year,cited_by_count,authorships",
-        },
-        headers=HEADERS,
-        timeout=25,
-    )
-    author_works = works_r.json().get("results", [])
-    work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
+    with st.spinner("Yazar eserleri çekiliyor..."):
+        author_works = fetch_author_works(author_id, max_works)
 
+    work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
     if not work_ids:
         st.info("Bu yazar için eser kaydı bulunamadı.")
         st.stop()
@@ -55,26 +114,18 @@ if author_query.strip():
             if aid and aid != author_id:
                 coauthors.add(aid)
 
+    chunks = [tuple(work_ids[i : i + chunk_size]) for i in range(0, len(work_ids), chunk_size)]
+    progress = st.progress(0)
+    status = st.empty()
+
     rows = []
     citing_work_ids = set()
 
-    for i in range(0, len(work_ids), 20):
-        chunk = "|".join(work_ids[i : i + 20])
-        citing_r = requests.get(
-            "https://api.openalex.org/works",
-            params={
-                "filter": f"cites:{chunk}",
-                "per-page": max_citing,
-                "select": "id,title,publication_year,authorships",
-            },
-            headers=HEADERS,
-            timeout=25,
-        )
-        if citing_r.status_code != 200:
-            st.warning(f"API yanıt kodu: {citing_r.status_code}")
-            continue
+    for idx, chunk in enumerate(chunks, start=1):
+        status.text(f"Atıf grupları taranıyor: {idx} / {len(chunks)}")
+        citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk)
 
-        for w in citing_r.json().get("results", []):
+        for w in citing_works:
             wid = (w.get("id") or "").split("/")[-1]
             if wid:
                 citing_work_ids.add(wid)
@@ -92,6 +143,9 @@ if author_query.strip():
                         "Yıl": year,
                         "Atıf Veren Makale": w_title,
                     })
+        progress.progress(idx / len(chunks))
+
+    status.empty()
 
     if rows:
         df = pd.DataFrame(rows)
@@ -125,4 +179,4 @@ if author_query.strip():
             st.subheader("Özet Satırı")
             st.dataframe(summary_df, use_container_width=True)
     else:
-        st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi (kaynakça indeksi eksik olabilir).")
+        st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi.")
