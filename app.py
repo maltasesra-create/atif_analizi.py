@@ -2,11 +2,23 @@ import time
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
 
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
+
+
+def inject_analytics():
+    # İsteğe bağlı: Plausible, Umami veya Google Analytics script kodunu buraya ekleyin.
+    # Kişi adı/e-posta kaydetmez; yalnızca anonim ziyaret sayıları verir.
+    analytics_html = st.secrets.get("ANALYTICS_HTML", "") if hasattr(st, "secrets") else ""
+    if analytics_html and str(analytics_html).strip():
+        components.html(str(analytics_html), height=0, width=0)
+
+
+inject_analytics()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -288,3 +300,5 @@ if author_query.strip():
                 st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
     else:
         st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi.")
+
+st.caption("Not: Uygulama ziyaretçi kimliği kaydetmez; analitik scripti yalnızca Streamlit Secrets üzerinden tanımlanırsa çalışır.")
