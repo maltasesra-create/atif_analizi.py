@@ -34,14 +34,15 @@ TITLES = [
 HEADERS = {"User-Agent": "mailto:research-check@example.org"}
 
 CSV_FIELDNAMES = [
-    "citation_type",
-    "source_author",
-    "target_author",
-    "source_work_id",
-    "source_work_title",
-    "target_work_id",
-    "target_work_title",
-    "publication_year",
+    "citation_scope",      # internal_cross | internal_self | external_citing | no_internal_match
+    "citing_work_title",   # Atıf YAPAN makale başlığı
+    "citing_authors",      # Atıf YAPAN yazar(lar)
+    "citing_work_id",      # Atıf YAPAN OpenAlex ID
+    "citing_year",         # Atıf YAPAN yıl
+    "cited_work_title",    # Atıf ALAN (hedef) makale başlığı
+    "cited_authors",       # Atıf ALAN yazar(lar)
+    "cited_work_id",       # Atıf ALAN OpenAlex ID
+    "cited_year",          # Atıf ALAN yıl
 ]
 
 
@@ -71,13 +72,37 @@ def search_work(title: str):
     return results[0] if results else None
 
 
-def get_work_by_id(openalex_id: str):
-    short_id = openalex_id.rstrip("/").split("/")[-1]
-    url = f"https://api.openalex.org/works/{short_id}"
-    return fetch_json(url)
+def extract_authors(work: dict) -> list[str]:
+    return [
+        a["author"]["display_name"]
+        for a in work.get("authorships", [])
+        if a.get("author") and a.get("author").get("display_name")
+    ]
 
 
-def run_citation_analysis(titles: list[str]):
+def short_openalex_id(wid: str) -> str:
+    return (wid or "").rstrip("/").split("/")[-1]
+
+
+def fetch_citing_works(openalex_id: str, max_results: int = 50) -> list[dict]:
+    """Hedef makaleye OpenAlex'te atıf yapan yayınları tek tek döner."""
+    sid = short_openalex_id(openalex_id)
+    if not sid:
+        return []
+    per_page = min(50, max_results)
+    url = (
+        f"https://api.openalex.org/works"
+        f"?filter=cites:{urllib.parse.quote(sid)}"
+        f"&per-page={per_page}&page=1"
+    )
+    try:
+        data = fetch_json(url)
+    except Exception:
+        return []
+    return data.get("results", [])[:max_results]
+
+
+def run_citation_analysis(titles: list[str], include_external: bool = True):
     works_by_id = {}
     title_to_id = {}
 
@@ -91,51 +116,97 @@ def run_citation_analysis(titles: list[str]):
 
     pair_counts = Counter()
     self_citations = Counter()
-    citation_records = []
+    rows = []
+    targets_with_internal_row = set()
 
+    # 1) Liste içi atıflar: kim -> kime (her çift ayrı satır)
     for src_id, src_work in works_by_id.items():
-        src_authors = [
-            a["author"]["display_name"]
-            for a in src_work.get("authorships", [])
-            if a.get("author")
-        ]
+        src_authors = extract_authors(src_work)
         src_title = src_work.get("title") or ""
         src_year = src_work.get("publication_year") or ""
-        ref_ids = src_work.get("referenced_works", [])
+        src_authors_str = "; ".join(src_authors)
 
-        # 1) Doğrudan bu listedeki makalelere verilen atıflar
-        for dst_id in ref_ids:
-            if dst_id in works_by_id:
-                dst_work = works_by_id[dst_id]
-                dst_title = dst_work.get("title") or ""
-                dst_authors = [
-                    a["author"]["display_name"]
-                    for a in dst_work.get("authorships", [])
-                    if a.get("author")
-                ]
-                for sa in src_authors:
-                    for da in dst_authors:
-                        if sa == da:
-                            ctype = "self_citation"
-                            self_citations[sa] += 1
-                        else:
-                            ctype = "cross_citation"
-                            pair_counts[(sa, da)] += 1
+        for dst_id in src_work.get("referenced_works", []):
+            if dst_id not in works_by_id:
+                continue
+            dst_work = works_by_id[dst_id]
+            dst_authors = extract_authors(dst_work)
+            dst_title = dst_work.get("title") or ""
+            dst_year = dst_work.get("publication_year") or ""
+            dst_authors_str = "; ".join(dst_authors)
 
-                        citation_records.append(
-                            {
-                                "citation_type": ctype,
-                                "source_author": sa,
-                                "target_author": da,
-                                "source_work_id": src_id,
-                                "source_work_title": src_title,
-                                "target_work_id": dst_id,
-                                "target_work_title": dst_title,
-                                "publication_year": src_year,
-                            }
-                        )
+            is_self = bool(set(src_authors) & set(dst_authors))
+            scope = "internal_self" if is_self else "internal_cross"
 
-    return works_by_id, title_to_id, pair_counts, self_citations, citation_records
+            for sa in src_authors:
+                for da in dst_authors:
+                    if sa == da:
+                        self_citations[sa] += 1
+                    else:
+                        pair_counts[(sa, da)] += 1
+
+            rows.append(
+                {
+                    "citation_scope": scope,
+                    "citing_work_title": src_title,
+                    "citing_authors": src_authors_str,
+                    "citing_work_id": short_openalex_id(src_id),
+                    "citing_year": src_year,
+                    "cited_work_title": dst_title,
+                    "cited_authors": dst_authors_str,
+                    "cited_work_id": short_openalex_id(dst_id),
+                    "cited_year": dst_year,
+                }
+            )
+            targets_with_internal_row.add(dst_id)
+
+    # 2) Dışarıdan atıf alan yayınlar (her atıf yapan makale ayrı satır)
+    if include_external:
+        for dst_id, dst_work in works_by_id.items():
+            dst_authors = extract_authors(dst_work)
+            dst_title = dst_work.get("title") or ""
+            dst_year = dst_work.get("publication_year") or ""
+            dst_authors_str = "; ".join(dst_authors)
+
+            citing_works = fetch_citing_works(dst_id, max_results=50)
+            for cw in citing_works:
+                cw_id = cw.get("id") or ""
+                if cw_id in works_by_id:
+                    continue  # Liste içi zaten yukarıda eklendi
+                rows.append(
+                    {
+                        "citation_scope": "external_citing",
+                        "citing_work_title": cw.get("title") or "",
+                        "citing_authors": "; ".join(extract_authors(cw)),
+                        "citing_work_id": short_openalex_id(cw_id),
+                        "citing_year": cw.get("publication_year") or "",
+                        "cited_work_title": dst_title,
+                        "cited_authors": dst_authors_str,
+                        "cited_work_id": short_openalex_id(dst_id),
+                        "cited_year": dst_year,
+                    }
+                )
+            time.sleep(0.1)
+
+    # 3) Hiç satır üretmemiş eşleşen makaleler de kaybolmasın
+    present_cited_ids = {r["cited_work_id"] for r in rows}
+    for wid, w in works_by_id.items():
+        if short_openalex_id(wid) not in present_cited_ids:
+            rows.append(
+                {
+                    "citation_scope": "no_internal_match",
+                    "citing_work_title": "",
+                    "citing_authors": "",
+                    "citing_work_id": "",
+                    "citing_year": "",
+                    "cited_work_title": w.get("title") or "",
+                    "cited_authors": "; ".join(extract_authors(w)),
+                    "cited_work_id": short_openalex_id(wid),
+                    "cited_year": w.get("publication_year") or "",
+                }
+            )
+
+    return works_by_id, title_to_id, pair_counts, self_citations, rows
 
 
 def records_to_csv_bytes(records: list[dict]) -> bytes:
@@ -151,70 +222,60 @@ def main() -> None:
 
     if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
         st.title("kuantum kulr Atıf Analizi")
+        include_external = st.checkbox(
+            "Dışarıdan atıf yapan makaleleri de ayrı satır olarak ekle",
+            value=True,
+        )
         if st.button("OpenAlex Atıf Analizini Çalıştır"):
-            works_by_id, title_to_id, pair_counts, self_citations, citation_records = (
-                run_citation_analysis(TITLES)
+            works_by_id, title_to_id, pair_counts, self_citations, rows = (
+                run_citation_analysis(TITLES, include_external=include_external)
             )
-            st.session_state["kuantum_kulr_analysis"] = {
+            st.session_state["kuantum_kulr_rows"] = {
                 "matched_count": len(works_by_id),
                 "unmatched_titles": [t for t in TITLES if t not in title_to_id],
                 "pair_counts": pair_counts,
                 "self_citations": self_citations,
-                "citation_records": citation_records,
+                "rows": rows,
             }
 
-        result = st.session_state.get("kuantum_kulr_analysis")
-        if result:
-            pair_counts = result["pair_counts"]
-            self_citations = result["self_citations"]
-            citation_records = result["citation_records"]
-
+        data = st.session_state.get("kuantum_kulr_rows")
+        if data:
             st.subheader("Liste İçi Yazar -> Yazar Atıfları")
             st.table(
                 [
-                    {"Kaynak Yazar": src_a, "Hedef Yazar": dst_a, "Atıf": cnt}
-                    for (src_a, dst_a), cnt in pair_counts.most_common()
+                    {"Kaynak Yazar": s, "Hedef Yazar": d, "Atıf": c}
+                    for (s, d), c in data["pair_counts"].most_common()
                 ]
             )
             st.subheader("Öz-Atıf (Aynı Yazar) Sayıları")
             st.table(
                 [
-                    {"Yazar": author, "Öz-Atıf": cnt}
-                    for author, cnt in self_citations.most_common()
+                    {"Yazar": a, "Öz-Atıf": c}
+                    for a, c in data["self_citations"].most_common()
                 ]
             )
 
-            st.subheader("Atıf Yapılan / Yapılan Makale Başlıkları (CSV)")
-            if citation_records:
-                st.dataframe(citation_records, use_container_width=True)
-                st.download_button(
-                    label="Atıf ve Makale Başlıklarını CSV İndir",
-                    data=records_to_csv_bytes(citation_records),
-                    file_name="kuantum_kulr_atif_makale_basliklari.csv",
-                    mime="text/csv",
-                )
-            else:
-                st.info("Liste içi atıf eşleşmesi bulunamadı.")
+            st.subheader("Hangi Makale Hangisine Atıf Yapmış? (Satır Bazlı CSV)")
+            st.dataframe(data["rows"], use_container_width=True)
+            st.download_button(
+                label="Atıf Eşleşmelerini CSV İndir",
+                data=records_to_csv_bytes(data["rows"]),
+                file_name="kuantum_kulr_atif_eslesmeleri.csv",
+                mime="text/csv",
+            )
 
-            if result["unmatched_titles"]:
+            if data["unmatched_titles"]:
                 with st.expander("Eşleşmeyen Başlıklar"):
-                    for title in result["unmatched_titles"]:
-                        st.write(f"- {title}")
+                    for t in data["unmatched_titles"]:
+                        st.write(f"- {t}")
         return
 
-    _, _, pair_counts, self_citations, citation_records = run_citation_analysis(TITLES)
-
-    print("=== LİSTE İÇİ YAZAR -> YAZAR ATIFLARI ===")
-    for (src_a, dst_a), cnt in pair_counts.most_common():
-        print(f"{src_a}  --->  {dst_a}  ({cnt})")
-
-    print("\n=== ÖZ-ATIF (AYNI YAZAR) SAYILARI ===")
-    for author, cnt in self_citations.most_common():
-        print(f"{author}: {cnt}")
-
-    with open("kuantum_kulr_atif_makale_basliklari.csv", "wb") as f:
-        f.write(records_to_csv_bytes(citation_records))
-    print("\nCSV kaydedildi: kuantum_kulr_atif_makale_basliklari.csv")
+    _, _, pair_counts, self_citations, rows = run_citation_analysis(
+        TITLES, include_external=True
+    )
+    with open("kuantum_kulr_atif_eslesmeleri.csv", "wb") as f:
+        f.write(records_to_csv_bytes(rows))
+    print(f"Toplam satır: {len(rows)} -> kuantum_kulr_atif_eslesmeleri.csv")
 
 
 if __name__ == "__main__":
