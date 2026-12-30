@@ -89,8 +89,13 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
             alt.Chart(top15_df)
             .mark_bar()
             .encode(
-                x=alt.X("Yazar:N", sort="-y", title="Yazar"),
-                y=alt.Y("Atıf Sayısı:Q", title="Atıf Sayısı"),
+                y=alt.Y(
+                    "Yazar:N",
+                    sort="-x",
+                    title="Yazar",
+                    axis=alt.Axis(labelLimit=260),
+                ),
+                x=alt.X("Atıf Sayısı:Q", title="Atıf Sayısı"),
                 color=alt.Color(
                     "Tür:N",
                     scale=alt.Scale(
@@ -101,7 +106,7 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
                 ),
                 tooltip=["Yazar", "Atıf Sayısı", "Tür"],
             )
-            .properties(height=360)
+            .properties(height=520)
         )
         st.altair_chart(chart, use_container_width=True)
     except Exception:
@@ -250,6 +255,7 @@ if author_query.strip():
             other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
 
             st.subheader("En Çok Atıf Veren Yazarlar (OpenAlex, Öz-Atıf Hariç)")
+            st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
             render_red_bar_chart(top15_df)
 
             summary_row = {
