@@ -2,6 +2,7 @@ import time
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
@@ -9,16 +10,46 @@ st.title("OpenAlex Akademisyen Atıf İnceleyici")
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 
 
+def inject_analytics():
+    try:
+        analytics_html = st.secrets.get("ANALYTICS_HTML", "")
+    except Exception:
+        analytics_html = ""
+    if analytics_html and str(analytics_html).strip():
+        components.html(str(analytics_html), height=0, width=0)
+
+
+inject_analytics()
+
+
+def _get_json(url: str, params: dict, timeout: int = 30, raise_on_error: bool = False) -> dict:
+    for attempt in range(2):
+        try:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(2)
+                continue
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            if raise_on_error:
+                raise
+            return {}
+    return {}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def search_authors(query: str):
-    r = requests.get(
+    data = _get_json(
         "https://api.openalex.org/authors",
         params={"search": query.strip(), "per-page": 5},
-        headers=HEADERS,
         timeout=20,
+        raise_on_error=True,
     )
-    r.raise_for_status()
-    return r.json().get("results", [])
+    return data.get("results", [])
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -27,7 +58,7 @@ def fetch_author_works(author_id: str, max_works: int):
     cursor = "*"
     while len(works) < max_works and cursor:
         page_size = min(200, max_works - len(works))
-        r = requests.get(
+        data = _get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"author.id:{author_id}",
@@ -36,17 +67,15 @@ def fetch_author_works(author_id: str, max_works: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,cited_by_count,authorships",
             },
-            headers=HEADERS,
             timeout=30,
+            raise_on_error=True,
         )
-        r.raise_for_status()
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
         works.extend(batch)
         cursor = (data.get("meta") or {}).get("next_cursor")
-    return works
+    return works[:max_works]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -57,7 +86,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
     chunk_filter = "|".join(chunk_ids)
 
     while cursor and pages < max_pages_per_chunk:
-        r = requests.get(
+        data = _get_json(
             "https://api.openalex.org/works",
             params={
                 "filter": f"cites:{chunk_filter}",
@@ -65,12 +94,9 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,authorships",
             },
-            headers=HEADERS,
             timeout=30,
+            raise_on_error=False,
         )
-        if r.status_code != 200:
-            break
-        data = r.json()
         batch = data.get("results", [])
         if not batch:
             break
@@ -89,8 +115,13 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
             alt.Chart(top15_df)
             .mark_bar()
             .encode(
-                x=alt.X("Yazar:N", sort="-y", title="Yazar"),
-                y=alt.Y("Atıf Sayısı:Q", title="Atıf Sayısı"),
+                y=alt.Y(
+                    "Yazar:N",
+                    sort="-x",
+                    title="Yazar",
+                    axis=alt.Axis(labelLimit=260),
+                ),
+                x=alt.X("Atıf Sayısı:Q", title="Atıf Sayısı"),
                 color=alt.Color(
                     "Tür:N",
                     scale=alt.Scale(
@@ -101,7 +132,7 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
                 ),
                 tooltip=["Yazar", "Atıf Sayısı", "Tür"],
             )
-            .properties(height=360)
+            .properties(height=520)
         )
         st.altair_chart(chart, use_container_width=True)
     except Exception:
@@ -109,13 +140,65 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
         st.bar_chart(series, color="#dc2626")
 
 
+def normalize_uploaded_csv(uploaded_file, author_query: str):
+    ext_df = pd.read_csv(uploaded_file)
+    if ext_df.empty:
+        return pd.DataFrame()
+
+    col_map = {c.lower().strip(): c for c in ext_df.columns}
+    author_col = (
+        col_map.get("atıf veren yazar")
+        or col_map.get("author")
+        or col_map.get("authors")
+        or ext_df.columns[0]
+    )
+    title_col = (
+        col_map.get("atıf veren makale")
+        or col_map.get("title")
+        or col_map.get("article")
+    )
+    year_col = col_map.get("yıl") or col_map.get("year")
+
+    author_norm = author_query.strip().lower()
+    rows_out = []
+    for _, r in ext_df.iterrows():
+        raw_name = str(r.get(author_col) or "").strip()
+        if not raw_name:
+            continue
+        is_self = bool(author_norm and author_norm in raw_name.lower())
+        rows_out.append({
+            "Atıf Veren Yazar": raw_name,
+            "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
+            "Yıl": r.get(year_col) if year_col else "",
+            "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
+        })
+    return pd.DataFrame(rows_out).drop_duplicates()
+
+
 author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
 max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 1000, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
 
+with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
+    scholar_total = st.number_input(
+        "Google Scholar toplam atıf sayısı (yalnızca kıyas için)",
+        min_value=0,
+        step=1,
+        value=0,
+    )
+    uploaded_csv = st.file_uploader(
+        "Ek atıf listesi CSV yükle (ana tabloya karışmaz)",
+        type=["csv"],
+    )
+
 if author_query.strip():
-    authors = search_authors(author_query)
+    try:
+        authors = search_authors(author_query)
+    except Exception as exc:
+        st.error(f"Yazar araması başarısız: {exc}")
+        st.stop()
+
     if not authors:
         st.warning("Yazar bulunamadı.")
         st.stop()
@@ -127,8 +210,12 @@ if author_query.strip():
     selected_label = st.selectbox("Profil seçin", list(options.keys()))
     author_id = options[selected_label]
 
-    with st.spinner("Yazar eserleri çekiliyor..."):
-        author_works = fetch_author_works(author_id, max_works)
+    try:
+        with st.spinner("Yazar eserleri çekiliyor..."):
+            author_works = fetch_author_works(author_id, max_works)
+    except Exception as exc:
+        st.error(f"Eserler alınamadı: {exc}")
+        st.stop()
 
     work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
     if not work_ids:
@@ -177,13 +264,13 @@ if author_query.strip():
 
     if rows:
         df = pd.DataFrame(rows)
-        st.subheader("Atıf Verenler (İsim İsim)")
+        st.subheader("Atıf Verenler (OpenAlex — İsim İsim)")
         st.dataframe(df, use_container_width=True)
 
         st.download_button(
-            "CSV Olarak İndir",
+            "OpenAlex CSV Olarak İndir",
             data=df.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"{author_id}_atif_verenler.csv",
+            file_name=f"{author_id}_openalex_atif_verenler.csv",
             mime="text/csv",
         )
 
@@ -202,18 +289,39 @@ if author_query.strip():
 
             other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
 
-            st.subheader("En Çok Atıf Veren Yazarlar (Öz-Atıf Hariç)")
+            st.subheader("En Çok Atıf Veren Yazarlar (OpenAlex, Öz-Atıf Hariç)")
+            st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
             render_red_bar_chart(top15_df)
 
-            summary_df = pd.DataFrame([{
+            summary_row = {
+                "Kaynak": "OpenAlex",
                 "İncelenen Eser": len(work_ids),
                 "Atıf Veren Makale": len(citing_work_ids),
-                "Dış Atıf Satırı": len(external_df),
+                "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
                 "Eşsiz Dış Yazar": int(counts.shape[0]),
                 "İlk 15 Dışı Satır Toplamı": other_total,
                 "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
-            }])
+            }
+            if scholar_total > 0:
+                summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
+                summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - len(citing_work_ids)
+
+            summary_df = pd.DataFrame([summary_row])
             st.subheader("Özet Satırı")
             st.dataframe(summary_df, use_container_width=True)
+
+        if uploaded_csv is not None:
+            extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
+            st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
+            st.caption(
+                "Not: Bu kayıtlar ana OpenAlex verisine karıştırılmaz; yazar ID'si içermediğinden "
+                "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
+            )
+            if not extra_df.empty:
+                st.dataframe(extra_df, use_container_width=True)
+            else:
+                st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
     else:
         st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi.")
+
+st.caption("Not: Uygulama ziyaretçi kimliği kaydetmez; analitik scripti yalnızca Streamlit Secrets üzerinden tanımlanırsa çalışır.")
