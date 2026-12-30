@@ -109,7 +109,7 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
         st.bar_chart(series, color="#dc2626")
 
 
-def normalize_uploaded_csv(uploaded_file, author_query: str, coauthors: set):
+def normalize_uploaded_csv(uploaded_file, author_query: str):
     ext_df = pd.read_csv(uploaded_file)
     if ext_df.empty:
         return pd.DataFrame()
@@ -137,13 +137,11 @@ def normalize_uploaded_csv(uploaded_file, author_query: str, coauthors: set):
         is_self = author_norm and author_norm in raw_name.lower()
         rows_out.append({
             "Atıf Veren Yazar": raw_name,
-            "Öz-Atıf mı?": "Evet" if is_self else "Hayır",
-            "Eski Ortak Yazar mı?": "Hayır",
+            "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
             "Yıl": r.get(year_col) if year_col else "",
             "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
-            "Kaynak": "CSV Yükleme",
         })
-    return pd.DataFrame(rows_out)
+    return pd.DataFrame(rows_out).drop_duplicates()
 
 
 author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
@@ -151,15 +149,15 @@ max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 100
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
 
-with st.expander("Google Scholar / Dış Kaynak Karşılaştırma ve CSV Birleştirme"):
+with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
     scholar_total = st.number_input(
-        "Google Scholar toplam atıf sayısı (isteğe bağlı)",
+        "Google Scholar toplam atıf sayısı (yalnızca kıyas için)",
         min_value=0,
         step=1,
         value=0,
     )
     uploaded_csv = st.file_uploader(
-        "Ek atıf listesi CSV yükle (isteğe bağlı)",
+        "Ek atıf listesi CSV yükle (ana tabloya karışmaz)",
         type=["csv"],
     )
 
@@ -219,31 +217,20 @@ if author_query.strip():
                         "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
                         "Yıl": year,
                         "Atıf Veren Makale": w_title,
-                        "Kaynak": "OpenAlex",
                     })
         progress.progress(idx / len(chunks))
 
     status.empty()
 
-    df = pd.DataFrame(rows) if rows else pd.DataFrame(
-        columns=["Atıf Veren Yazar", "Öz-Atıf mı?", "Eski Ortak Yazar mı?", "Yıl", "Atıf Veren Makale", "Kaynak"]
-    )
-
-    if uploaded_csv is not None:
-        extra_df = normalize_uploaded_csv(uploaded_csv, author_query, coauthors)
-        if not extra_df.empty:
-            df = pd.concat([df, extra_df], ignore_index=True).drop_duplicates(
-                subset=["Atıf Veren Yazar", "Atıf Veren Makale", "Yıl"]
-            )
-
-    if not df.empty:
-        st.subheader("Atıf Verenler (İsim İsim)")
+    if rows:
+        df = pd.DataFrame(rows)
+        st.subheader("Atıf Verenler (OpenAlex — İsim İsim)")
         st.dataframe(df, use_container_width=True)
 
         st.download_button(
-            "CSV Olarak İndir",
+            "OpenAlex CSV Olarak İndir",
             data=df.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"{author_id}_atif_verenler.csv",
+            file_name=f"{author_id}_openalex_atif_verenler.csv",
             mime="text/csv",
         )
 
@@ -261,13 +248,12 @@ if author_query.strip():
             top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
 
             other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
-            source_label = "OpenAlex + CSV" if uploaded_csv is not None else "OpenAlex"
 
-            st.subheader("En Çok Atıf Veren Yazarlar (Öz-Atıf Hariç)")
+            st.subheader("En Çok Atıf Veren Yazarlar (OpenAlex, Öz-Atıf Hariç)")
             render_red_bar_chart(top15_df)
 
             summary_row = {
-                "Kaynak": source_label,
+                "Kaynak": "OpenAlex",
                 "İncelenen Eser": len(work_ids),
                 "Atıf Veren Makale": len(citing_work_ids),
                 "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
@@ -282,5 +268,17 @@ if author_query.strip():
             summary_df = pd.DataFrame([summary_row])
             st.subheader("Özet Satırı")
             st.dataframe(summary_df, use_container_width=True)
+
+        if uploaded_csv is not None:
+            extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
+            st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
+            st.caption(
+                "Not: Bu kayıtlar ana OpenAlex verisine karıştırılmaz; yazar ID'si içermediğinden "
+                "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
+            )
+            if not extra_df.empty:
+                st.dataframe(extra_df, use_container_width=True)
+            else:
+                st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
     else:
         st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi.")
