@@ -6,9 +6,10 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
-st.caption("Akademik eser ve atıf dağılımı incelemesi")
+st.caption("kuantum kulr — Akademik eser ve atıf dağılımı incelemesi")
 
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
+S2_BASE = "https://api.semanticscholar.org/graph/v1"
 
 
 def inject_analytics():
@@ -31,11 +32,19 @@ def _wait_429(response, attempt: int):
         time.sleep(2 * (attempt + 1))
 
 
-def _get_json(url: str, params: dict, timeout: int = 30, raise_on_error: bool = False) -> dict:
+def _get_json(
+    url: str,
+    params: dict,
+    timeout: int = 15,
+    raise_on_error: bool = False,
+    headers: dict | None = None,
+    retries: int = 2,
+) -> dict:
     last_exc = None
-    for attempt in range(3):
+    req_headers = headers if headers is not None else HEADERS
+    for attempt in range(retries):
         try:
-            r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+            r = requests.get(url, params=params, headers=req_headers, timeout=timeout)
             if r.status_code == 429:
                 last_exc = requests.HTTPError(f"429 Too Many Requests: {url}", response=r)
                 _wait_429(r, attempt)
@@ -44,7 +53,7 @@ def _get_json(url: str, params: dict, timeout: int = 30, raise_on_error: bool = 
             return r.json()
         except Exception as exc:
             last_exc = exc
-            time.sleep(0.7 * (attempt + 1))
+            time.sleep(0.6 * (attempt + 1))
     if raise_on_error and last_exc is not None:
         raise last_exc
     return {}
@@ -55,7 +64,7 @@ def search_authors(query: str):
     data = _get_json(
         "https://api.openalex.org/authors",
         params={"search": query.strip(), "per-page": 5},
-        timeout=20,
+        timeout=12,
         raise_on_error=True,
     )
     return data.get("results", [])
@@ -76,7 +85,7 @@ def fetch_author_works(author_id: str, max_works: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,cited_by_count,authorships",
             },
-            timeout=30,
+            timeout=18,
             raise_on_error=True,
         )
         batch = data.get("results", [])
@@ -104,7 +113,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
                 "cursor": cursor,
                 "select": "id,title,publication_year,authorships",
             },
-            timeout=30,
+            timeout=18,
             raise_on_error=False,
         )
         batch = data.get("results", [])
@@ -115,6 +124,91 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
         pages += 1
         time.sleep(0.35)
     return results
+
+
+@st.cache_data(ttl=7200, show_spinner=False)
+def s2_search_authors(query: str):
+    data = _get_json(
+        f"{S2_BASE}/author/search",
+        params={"query": query.strip(), "limit": 5, "fields": "authorId,name,paperCount,citationCount"},
+        timeout=12,
+        raise_on_error=True,
+        headers={"User-Agent": HEADERS["User-Agent"]},
+        retries=1,
+    )
+    return data.get("data", [])
+
+
+@st.cache_data(ttl=7200, show_spinner=False)
+def s2_build_report(author_id: str, author_name: str, max_works: int, max_citations_per_paper: int = 50):
+    papers_resp = _get_json(
+        f"{S2_BASE}/author/{author_id}/papers",
+        params={
+            "limit": min(100, max_works),
+            "fields": "paperId,title,year,citationCount,authors",
+        },
+        timeout=15,
+        raise_on_error=True,
+        headers={"User-Agent": HEADERS["User-Agent"]},
+        retries=1,
+    )
+    papers = papers_resp.get("data", [])[:max_works]
+    if not papers:
+        return None
+
+    coauthor_ids = set()
+    for p in papers:
+        for a in p.get("authors") or []:
+            aid = a.get("authorId")
+            if aid and aid != author_id:
+                coauthor_ids.add(aid)
+
+    rows = []
+    citing_paper_ids = set()
+
+    for p in papers[: min(25, len(papers))]:
+        pid = p.get("paperId")
+        if not pid or (p.get("citationCount") or 0) == 0:
+            continue
+        cit_resp = _get_json(
+            f"{S2_BASE}/paper/{pid}/citations",
+            params={"limit": max_citations_per_paper, "fields": "paperId,title,year,authors"},
+            timeout=15,
+            raise_on_error=False,
+            headers={"User-Agent": HEADERS["User-Agent"]},
+            retries=1,
+        )
+        for item in cit_resp.get("data") or []:
+            citing = item.get("citingPaper") or {}
+            cid = citing.get("paperId")
+            if cid:
+                citing_paper_ids.add(cid)
+            title = citing.get("title") or ""
+            year = citing.get("year") or ""
+            for a in citing.get("authors") or []:
+                name = a.get("name")
+                aid = a.get("authorId")
+                if name:
+                    rows.append({
+                        "Atıf Veren Yazar": name,
+                        "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
+                        "Eski Ortak Yazar mı?": "Evet" if aid in coauthor_ids else "Hayır",
+                        "Yıl": year,
+                        "Atıf Veren Makale": title,
+                    })
+        time.sleep(0.35)
+
+    if not rows:
+        return None
+
+    return {
+        "source": "Semantic Scholar (Yedek)",
+        "author_id": author_id,
+        "author_name": author_name,
+        "work_count": len(papers),
+        "citing_work_count": len(citing_paper_ids),
+        "rows": rows,
+    }
 
 
 def render_red_bar_chart(top15_df: pd.DataFrame):
@@ -186,9 +280,13 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
 
 
 author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
-max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 1000, step=10)
+max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
-max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
+max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 1)
+enable_s2_fallback = st.checkbox(
+    "OpenAlex yanıt vermezse Semantic Scholar yedeğini dene",
+    value=True,
+)
 
 with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
     scholar_total = st.number_input(
@@ -202,138 +300,34 @@ with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İste
         type=["csv"],
     )
 
+col_run, col_clear = st.columns([2, 1])
+run_scan = col_run.button("Analizi Başlat / Yenile", type="primary")
+if col_clear.button("Önceki Raporu Temizle"):
+    st.session_state.pop("last_report", None)
+    st.session_state.pop("authors_cache", None)
+    st.session_state.pop("s2_authors_cache", None)
+
+active_source = "openalex"
 authors = []
-if author_query.strip():
+
+if run_scan and author_query.strip():
     try:
         authors = search_authors(author_query)
+        st.session_state["authors_cache"] = authors
+        st.session_state["active_source"] = "openalex"
     except Exception:
-        st.warning("Veri kaynağı şu an yanıt veremiyor; lütfen biraz sonra tekrar deneyin.")
-        if "last_report" not in st.session_state:
-            st.stop()
+        st.warning("OpenAlex şu an yanıt vermiyor; lütfen biraz sonra tekrar deneyin.")
+        if enable_s2_fallback:
+            try:
+                with st.spinner("Semantic Scholar yedek profil araması yapılıyor..."):
+                    s2_authors = s2_search_authors(author_query)
+                st.session_state["s2_authors_cache"] = s2_authors
+                st.session_state["active_source"] = "s2"
+            except Exception:
+                st.info("Semantic Scholar yedeği de şu an yanıt vermedi.")
+        authors = st.session_state.get("authors_cache", [])
+else:
+    authors = st.session_state.get("authors_cache", [])
+    active_source = st.session_state.get("active_source", "openalex")
 
-if authors:
-    options = {
-        f"{a['display_name']} ({a.get('works_count', 0)} eser)": a["id"].split("/")[-1]
-        for a in authors
-    }
-    selected_label = st.selectbox("Profil seçin", list(options.keys()))
-    author_id = options[selected_label]
-
-    try:
-        with st.spinner("Yazar eserleri çekiliyor..."):
-            author_works = fetch_author_works(author_id, max_works)
-    except Exception:
-        st.warning("Eser listesi şu an alınamadı; lütfen daha sonra tekrar deneyin.")
-        author_works = []
-
-    work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
-    if work_ids:
-        coauthors = set()
-        for w in author_works:
-            for auth in w.get("authorships", []):
-                aid = ((auth.get("author") or {}).get("id") or "").split("/")[-1]
-                if aid and aid != author_id:
-                    coauthors.add(aid)
-
-        chunks = [tuple(work_ids[i : i + chunk_size]) for i in range(0, len(work_ids), chunk_size)]
-        progress = st.progress(0)
-        status = st.empty()
-
-        rows = []
-        citing_work_ids = set()
-
-        for idx, chunk in enumerate(chunks, start=1):
-            status.text(f"Atıf grupları taranıyor: {idx} / {len(chunks)}")
-            citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk)
-
-            for w in citing_works:
-                wid = (w.get("id") or "").split("/")[-1]
-                if wid:
-                    citing_work_ids.add(wid)
-                w_title = w.get("title") or ""
-                year = w.get("publication_year") or ""
-                for auth in w.get("authorships", []):
-                    a_info = auth.get("author") or {}
-                    name = a_info.get("display_name")
-                    aid = (a_info.get("id") or "").split("/")[-1]
-                    if name:
-                        rows.append({
-                            "Atıf Veren Yazar": name,
-                            "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
-                            "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
-                            "Yıl": year,
-                            "Atıf Veren Makale": w_title,
-                        })
-            progress.progress(idx / len(chunks))
-
-        status.empty()
-        if rows:
-            st.session_state["last_report"] = {
-                "author_id": author_id,
-                "work_count": len(work_ids),
-                "citing_work_count": len(citing_work_ids),
-                "rows": rows,
-            }
-
-report = st.session_state.get("last_report")
-if report and report.get("rows"):
-    df = pd.DataFrame(report["rows"])
-    st.subheader("Atıf Verenler (OpenAlex — İsim İsim)")
-    st.dataframe(df, use_container_width=True)
-
-    st.download_button(
-        "OpenAlex CSV Olarak İndir",
-        data=df.to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"{report['author_id']}_openalex_atif_verenler.csv",
-        mime="text/csv",
-    )
-
-    external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
-    if not external_df.empty:
-        coauthor_map = (
-            external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"]
-            .agg(lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar")
-        )
-        counts = external_df["Atıf Veren Yazar"].value_counts()
-        top15_df = pd.DataFrame({
-            "Yazar": counts.head(15).index,
-            "Atıf Sayısı": counts.head(15).values.astype(int),
-        })
-        top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
-
-        other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
-
-        st.subheader("En Çok Atıf Veren Yazarlar (OpenAlex, Öz-Atıf Hariç)")
-        st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
-        render_red_bar_chart(top15_df)
-
-        summary_row = {
-            "Kaynak": "OpenAlex",
-            "İncelenen Eser": report["work_count"],
-            "Atıf Veren Makale": report["citing_work_count"],
-            "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
-            "Eşsiz Dış Yazar": int(counts.shape[0]),
-            "İlk 15 Dışı Satır Toplamı": other_total,
-            "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
-        }
-        if scholar_total > 0:
-            summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
-            summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - report["citing_work_count"]
-
-        summary_df = pd.DataFrame([summary_row])
-        st.subheader("Özet Satırı")
-        st.dataframe(summary_df, use_container_width=True)
-
-if uploaded_csv is not None:
-    extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
-    st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
-    st.caption(
-        "Not: Bu kayıtlar ana OpenAlex verisine karıştırılmaz; yazar ID'si içermediğinden "
-        "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
-    )
-    if not extra_df.empty:
-        st.dataframe(extra_df, use_container_width=True)
-    else:
-        st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
-
-st.caption("Not: Uygulama ziyaretçi kimliği kaydetmez; analitik scripti yalnızca Streamlit Secrets üzerinden tanımlanırsa çalışır.")
+s2_authors = st.session_state.get("s2_
