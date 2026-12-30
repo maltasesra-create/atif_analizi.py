@@ -1,4 +1,6 @@
 from collections import Counter
+import csv
+import io
 import json
 import time
 import urllib.parse
@@ -30,6 +32,17 @@ TITLES = [
 ]
 
 HEADERS = {"User-Agent": "mailto:research-check@example.org"}
+
+CSV_FIELDNAMES = [
+    "citation_type",
+    "source_author",
+    "target_author",
+    "source_work_id",
+    "source_work_title",
+    "target_work_id",
+    "target_work_title",
+    "publication_year",
+]
 
 
 def inject_analytics() -> None:
@@ -78,6 +91,7 @@ def run_citation_analysis(titles: list[str]):
 
     pair_counts = Counter()
     self_citations = Counter()
+    citation_records = []
 
     for src_id, src_work in works_by_id.items():
         src_authors = [
@@ -85,24 +99,51 @@ def run_citation_analysis(titles: list[str]):
             for a in src_work.get("authorships", [])
             if a.get("author")
         ]
+        src_title = src_work.get("title") or ""
+        src_year = src_work.get("publication_year") or ""
         ref_ids = src_work.get("referenced_works", [])
 
         # 1) Doğrudan bu listedeki makalelere verilen atıflar
         for dst_id in ref_ids:
             if dst_id in works_by_id:
+                dst_work = works_by_id[dst_id]
+                dst_title = dst_work.get("title") or ""
                 dst_authors = [
                     a["author"]["display_name"]
-                    for a in works_by_id[dst_id].get("authorships", [])
+                    for a in dst_work.get("authorships", [])
                     if a.get("author")
                 ]
                 for sa in src_authors:
                     for da in dst_authors:
                         if sa == da:
+                            ctype = "self_citation"
                             self_citations[sa] += 1
                         else:
+                            ctype = "cross_citation"
                             pair_counts[(sa, da)] += 1
 
-    return works_by_id, title_to_id, pair_counts, self_citations
+                        citation_records.append(
+                            {
+                                "citation_type": ctype,
+                                "source_author": sa,
+                                "target_author": da,
+                                "source_work_id": src_id,
+                                "source_work_title": src_title,
+                                "target_work_id": dst_id,
+                                "target_work_title": dst_title,
+                                "publication_year": src_year,
+                            }
+                        )
+
+    return works_by_id, title_to_id, pair_counts, self_citations, citation_records
+
+
+def records_to_csv_bytes(records: list[dict]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES)
+    writer.writeheader()
+    writer.writerows(records)
+    return buf.getvalue().encode("utf-8-sig")
 
 
 def main() -> None:
@@ -111,7 +152,23 @@ def main() -> None:
     if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
         st.title("kuantum kulr Atıf Analizi")
         if st.button("OpenAlex Atıf Analizini Çalıştır"):
-            _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+            works_by_id, title_to_id, pair_counts, self_citations, citation_records = (
+                run_citation_analysis(TITLES)
+            )
+            st.session_state["kuantum_kulr_analysis"] = {
+                "matched_count": len(works_by_id),
+                "unmatched_titles": [t for t in TITLES if t not in title_to_id],
+                "pair_counts": pair_counts,
+                "self_citations": self_citations,
+                "citation_records": citation_records,
+            }
+
+        result = st.session_state.get("kuantum_kulr_analysis")
+        if result:
+            pair_counts = result["pair_counts"]
+            self_citations = result["self_citations"]
+            citation_records = result["citation_records"]
+
             st.subheader("Liste İçi Yazar -> Yazar Atıfları")
             st.table(
                 [
@@ -126,9 +183,26 @@ def main() -> None:
                     for author, cnt in self_citations.most_common()
                 ]
             )
+
+            st.subheader("Atıf Yapılan / Yapılan Makale Başlıkları (CSV)")
+            if citation_records:
+                st.dataframe(citation_records, use_container_width=True)
+                st.download_button(
+                    label="Atıf ve Makale Başlıklarını CSV İndir",
+                    data=records_to_csv_bytes(citation_records),
+                    file_name="kuantum_kulr_atif_makale_basliklari.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("Liste içi atıf eşleşmesi bulunamadı.")
+
+            if result["unmatched_titles"]:
+                with st.expander("Eşleşmeyen Başlıklar"):
+                    for title in result["unmatched_titles"]:
+                        st.write(f"- {title}")
         return
 
-    _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+    _, _, pair_counts, self_citations, citation_records = run_citation_analysis(TITLES)
 
     print("=== LİSTE İÇİ YAZAR -> YAZAR ATIFLARI ===")
     for (src_a, dst_a), cnt in pair_counts.most_common():
@@ -137,6 +211,10 @@ def main() -> None:
     print("\n=== ÖZ-ATIF (AYNI YAZAR) SAYILARI ===")
     for author, cnt in self_citations.most_common():
         print(f"{author}: {cnt}")
+
+    with open("kuantum_kulr_atif_makale_basliklari.csv", "wb") as f:
+        f.write(records_to_csv_bytes(citation_records))
+    print("\nCSV kaydedildi: kuantum_kulr_atif_makale_basliklari.csv")
 
 
 if __name__ == "__main__":
