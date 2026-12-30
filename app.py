@@ -1,290 +1,282 @@
+from collections import Counter
+import csv
+import io
+import json
 import time
-import pandas as pd
-import requests
-import streamlit as st
+import urllib.parse
+import urllib.request
 
-st.set_page_config(page_title="Atıf Analizi", layout="wide")
-st.title("OpenAlex Akademisyen Atıf İnceleyici")
+try:
+    import streamlit as st
+    import streamlit.components.v1 as components
+except ImportError:
+    st = None
+    components = None
 
-HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
+TITLES = [
+    "Low-Carbon Economic Growth and Bio-Renewable Energy Efficiency in Top High-Income European Union (EU) Countries: Role of Bank-Based Financial Development",
+    "The Nexus Between Green Finance, Green Energy, Green Technology, and Fintech: A Pathway to Sustainable Development",
+    "The Anticancer Effect of Curcumin and Piperine Combination in Non-Small Cell Lung Cancer Cells",
+    "Impar ganglion block for patients with persistent posttraumatic coccydynia",
+    "Can the Systemic Immune-Inflammation Index Predict the Risk of Postoperative Atrial Fibrillation in Patients with Low Ejection Fraction Undergoing Coronary Artery Bypass Grafting?",
+    "Yapay Zekâ Sohbet Robotunun Yenilik Hizmet Kalitesinin Ölçülmesi: E-Ticaret, Sağlık ve Gastronomi Platformlarının Kıyaslanması",
+    "Comparison of computed tomography texture analysis findings of ground glass opacities detected in coronavirus disease 2019 and other viral pneumonias",
+    "The Effect of Electromagnetic Field Exposure on Fetal Development",
+    "Evaluation of UCA1/miR-138/CDK6 Network in the Patients with Laryngeal Squamous Cell Carcinoma",
+    "The Use of Propofol to Induce Anesthesia can Mitigate the Oxidative Stress Created by Laparoscopic Cholecystectomy, but not Thiopental",
+    "Factors Related to Middle-Long-Term Mortality in Acute Kidney Injury",
+    "Apigenin-7-Glucoside Attenuates Hydrogen Peroxide-Induced Oxidative Stress and Neuronal Death in SH-SY5Y Cells Via Activation of Antioxidant Enzymes System and Inhibition of Caspases Genes Expression",
+    "Preliminary design and analysis of an afterburner module",
+    "The Role of Online Communication Platforms in Maintaining Social Connectedness When Face-to-face Communication is Restricted",
+    "Is Acteoside Effects on Colon Cancer Stem Cells Via Inflamation or Apoptosis?",
+]
 
+HEADERS = {"User-Agent": "mailto:research-check@example.org"}
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def search_authors(query: str):
-    r = requests.get(
-        "https://api.openalex.org/authors",
-        params={"search": query.strip(), "per-page": 5},
-        headers=HEADERS,
-        timeout=20,
-    )
-    r.raise_for_status()
-    return r.json().get("results", [])
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_author_works(author_id: str, max_works: int):
-    works = []
-    cursor = "*"
-    while len(works) < max_works and cursor:
-        page_size = min(200, max_works - len(works))
-        r = requests.get(
-            "https://api.openalex.org/works",
-            params={
-                "filter": f"author.id:{author_id}",
-                "sort": "cited_by_count:desc",
-                "per-page": page_size,
-                "cursor": cursor,
-                "select": "id,title,publication_year,cited_by_count,authorships",
-            },
-            headers=HEADERS,
-            timeout=30,
-        )
-        r.raise_for_status()
-        data = r.json()
-        batch = data.get("results", [])
-        if not batch:
-            break
-        works.extend(batch)
-        cursor = (data.get("meta") or {}).get("next_cursor")
-    return works
+CSV_FIELDNAMES = [
+    "citation_scope",      # internal_cross | internal_self | external_citing | no_internal_match
+    "citing_work_title",   # Atıf YAPAN makale başlığı
+    "citing_authors",      # Atıf YAPAN yazar(lar)
+    "citing_work_id",      # Atıf YAPAN OpenAlex ID
+    "citing_year",         # Atıf YAPAN yıl
+    "cited_work_title",    # Atıf ALAN (hedef) makale başlığı
+    "cited_authors",       # Atıf ALAN yazar(lar)
+    "cited_work_id",       # Atıf ALAN OpenAlex ID
+    "cited_year",          # Atıf ALAN yıl
+]
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
-    results = []
-    cursor = "*"
-    pages = 0
-    chunk_filter = "|".join(chunk_ids)
-
-    while cursor and pages < max_pages_per_chunk:
-        r = requests.get(
-            "https://api.openalex.org/works",
-            params={
-                "filter": f"cites:{chunk_filter}",
-                "per-page": 200,
-                "cursor": cursor,
-                "select": "id,title,publication_year,authorships",
-            },
-            headers=HEADERS,
-            timeout=30,
-        )
-        if r.status_code != 200:
-            break
-        data = r.json()
-        batch = data.get("results", [])
-        if not batch:
-            break
-        results.extend(batch)
-        cursor = (data.get("meta") or {}).get("next_cursor")
-        pages += 1
-        time.sleep(0.15)
-    return results
-
-
-def render_red_bar_chart(top15_df: pd.DataFrame):
+def inject_analytics() -> None:
+    """Streamlit Secrets içindeki ANALYTICS_HTML bloğunu sayfaya enjekte eder."""
+    if st is None or components is None:
+        return
     try:
-        import altair as alt
-
-        chart = (
-            alt.Chart(top15_df)
-            .mark_bar()
-            .encode(
-                y=alt.Y(
-                    "Yazar:N",
-                    sort="-x",
-                    title="Yazar",
-                    axis=alt.Axis(labelLimit=260),
-                ),
-                x=alt.X("Atıf Sayısı:Q", title="Atıf Sayısı"),
-                color=alt.Color(
-                    "Tür:N",
-                    scale=alt.Scale(
-                        domain=["Dış Yazar", "Eski Ortak Yazar"],
-                        range=["#dc2626", "#7f1d1d"],
-                    ),
-                    title="Kategori",
-                ),
-                tooltip=["Yazar", "Atıf Sayısı", "Tür"],
-            )
-            .properties(height=520)
-        )
-        st.altair_chart(chart, use_container_width=True)
+        analytics_html = st.secrets.get("ANALYTICS_HTML", "")
     except Exception:
-        series = top15_df.set_index("Yazar")["Atıf Sayısı"]
-        st.bar_chart(series, color="#dc2626")
+        analytics_html = ""
+    if analytics_html:
+        components.html(analytics_html, height=0, width=0)
 
 
-def normalize_uploaded_csv(uploaded_file, author_query: str):
-    ext_df = pd.read_csv(uploaded_file)
-    if ext_df.empty:
-        return pd.DataFrame()
+def fetch_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-    col_map = {c.lower().strip(): c for c in ext_df.columns}
-    author_col = (
-        col_map.get("atıf veren yazar")
-        or col_map.get("author")
-        or col_map.get("authors")
-        or ext_df.columns[0]
+
+def search_work(title: str):
+    q = urllib.parse.quote(title)
+    url = f"https://api.openalex.org/works?search={q}&per-page=1"
+    data = fetch_json(url)
+    results = data.get("results", [])
+    return results[0] if results else None
+
+
+def extract_authors(work: dict) -> list[str]:
+    return [
+        a["author"]["display_name"]
+        for a in work.get("authorships", [])
+        if a.get("author") and a.get("author").get("display_name")
+    ]
+
+
+def short_openalex_id(wid: str) -> str:
+    return (wid or "").rstrip("/").split("/")[-1]
+
+
+def fetch_citing_works(openalex_id: str, max_results: int = 50) -> list[dict]:
+    """Hedef makaleye OpenAlex'te atıf yapan yayınları tek tek döner."""
+    sid = short_openalex_id(openalex_id)
+    if not sid:
+        return []
+    per_page = min(50, max_results)
+    url = (
+        f"https://api.openalex.org/works"
+        f"?filter=cites:{urllib.parse.quote(sid)}"
+        f"&per-page={per_page}&page=1"
     )
-    title_col = (
-        col_map.get("atıf veren makale")
-        or col_map.get("title")
-        or col_map.get("article")
-    )
-    year_col = col_map.get("yıl") or col_map.get("year")
-
-    author_norm = author_query.strip().lower()
-    rows_out = []
-    for _, r in ext_df.iterrows():
-        raw_name = str(r.get(author_col) or "").strip()
-        if not raw_name:
-            continue
-        is_self = author_norm and author_norm in raw_name.lower()
-        rows_out.append({
-            "Atıf Veren Yazar": raw_name,
-            "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
-            "Yıl": r.get(year_col) if year_col else "",
-            "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
-        })
-    return pd.DataFrame(rows_out).drop_duplicates()
+    try:
+        data = fetch_json(url)
+    except Exception:
+        return []
+    return data.get("results", [])[:max_results]
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
-max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 1000, step=10)
-chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
-max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 2)
+def run_citation_analysis(titles: list[str], include_external: bool = True):
+    works_by_id = {}
+    title_to_id = {}
 
-with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
-    scholar_total = st.number_input(
-        "Google Scholar toplam atıf sayısı (yalnızca kıyas için)",
-        min_value=0,
-        step=1,
-        value=0,
-    )
-    uploaded_csv = st.file_uploader(
-        "Ek atıf listesi CSV yükle (ana tabloya karışmaz)",
-        type=["csv"],
-    )
+    for t in titles:
+        w = search_work(t)
+        if w:
+            wid = w["id"]
+            works_by_id[wid] = w
+            title_to_id[t] = wid
+        time.sleep(0.15)
 
-if author_query.strip():
-    authors = search_authors(author_query)
-    if not authors:
-        st.warning("Yazar bulunamadı.")
-        st.stop()
-
-    options = {
-        f"{a['display_name']} ({a.get('works_count', 0)} eser)": a["id"].split("/")[-1]
-        for a in authors
-    }
-    selected_label = st.selectbox("Profil seçin", list(options.keys()))
-    author_id = options[selected_label]
-
-    with st.spinner("Yazar eserleri çekiliyor..."):
-        author_works = fetch_author_works(author_id, max_works)
-
-    work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
-    if not work_ids:
-        st.info("Bu yazar için eser kaydı bulunamadı.")
-        st.stop()
-
-    coauthors = set()
-    for w in author_works:
-        for auth in w.get("authorships", []):
-            aid = ((auth.get("author") or {}).get("id") or "").split("/")[-1]
-            if aid and aid != author_id:
-                coauthors.add(aid)
-
-    chunks = [tuple(work_ids[i : i + chunk_size]) for i in range(0, len(work_ids), chunk_size)]
-    progress = st.progress(0)
-    status = st.empty()
-
+    pair_counts = Counter()
+    self_citations = Counter()
     rows = []
-    citing_work_ids = set()
+    targets_with_internal_row = set()
 
-    for idx, chunk in enumerate(chunks, start=1):
-        status.text(f"Atıf grupları taranıyor: {idx} / {len(chunks)}")
-        citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk)
+    # 1) Liste içi atıflar: kim -> kime (her çift ayrı satır)
+    for src_id, src_work in works_by_id.items():
+        src_authors = extract_authors(src_work)
+        src_title = src_work.get("title") or ""
+        src_year = src_work.get("publication_year") or ""
+        src_authors_str = "; ".join(src_authors)
 
-        for w in citing_works:
-            wid = (w.get("id") or "").split("/")[-1]
-            if wid:
-                citing_work_ids.add(wid)
-            w_title = w.get("title") or ""
-            year = w.get("publication_year") or ""
-            for auth in w.get("authorships", []):
-                a_info = auth.get("author") or {}
-                name = a_info.get("display_name")
-                aid = (a_info.get("id") or "").split("/")[-1]
-                if name:
-                    rows.append({
-                        "Atıf Veren Yazar": name,
-                        "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
-                        "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
-                        "Yıl": year,
-                        "Atıf Veren Makale": w_title,
-                    })
-        progress.progress(idx / len(chunks))
+        for dst_id in src_work.get("referenced_works", []):
+            if dst_id not in works_by_id:
+                continue
+            dst_work = works_by_id[dst_id]
+            dst_authors = extract_authors(dst_work)
+            dst_title = dst_work.get("title") or ""
+            dst_year = dst_work.get("publication_year") or ""
+            dst_authors_str = "; ".join(dst_authors)
 
-    status.empty()
+            is_self = bool(set(src_authors) & set(dst_authors))
+            scope = "internal_self" if is_self else "internal_cross"
 
-    if rows:
-        df = pd.DataFrame(rows)
-        st.subheader("Atıf Verenler (OpenAlex — İsim İsim)")
-        st.dataframe(df, use_container_width=True)
+            for sa in src_authors:
+                for da in dst_authors:
+                    if sa == da:
+                        self_citations[sa] += 1
+                    else:
+                        pair_counts[(sa, da)] += 1
 
-        st.download_button(
-            "OpenAlex CSV Olarak İndir",
-            data=df.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"{author_id}_openalex_atif_verenler.csv",
-            mime="text/csv",
+            rows.append(
+                {
+                    "citation_scope": scope,
+                    "citing_work_title": src_title,
+                    "citing_authors": src_authors_str,
+                    "citing_work_id": short_openalex_id(src_id),
+                    "citing_year": src_year,
+                    "cited_work_title": dst_title,
+                    "cited_authors": dst_authors_str,
+                    "cited_work_id": short_openalex_id(dst_id),
+                    "cited_year": dst_year,
+                }
+            )
+            targets_with_internal_row.add(dst_id)
+
+    # 2) Dışarıdan atıf alan yayınlar (her atıf yapan makale ayrı satır)
+    if include_external:
+        for dst_id, dst_work in works_by_id.items():
+            dst_authors = extract_authors(dst_work)
+            dst_title = dst_work.get("title") or ""
+            dst_year = dst_work.get("publication_year") or ""
+            dst_authors_str = "; ".join(dst_authors)
+
+            citing_works = fetch_citing_works(dst_id, max_results=50)
+            for cw in citing_works:
+                cw_id = cw.get("id") or ""
+                if cw_id in works_by_id:
+                    continue  # Liste içi zaten yukarıda eklendi
+                rows.append(
+                    {
+                        "citation_scope": "external_citing",
+                        "citing_work_title": cw.get("title") or "",
+                        "citing_authors": "; ".join(extract_authors(cw)),
+                        "citing_work_id": short_openalex_id(cw_id),
+                        "citing_year": cw.get("publication_year") or "",
+                        "cited_work_title": dst_title,
+                        "cited_authors": dst_authors_str,
+                        "cited_work_id": short_openalex_id(dst_id),
+                        "cited_year": dst_year,
+                    }
+                )
+            time.sleep(0.1)
+
+    # 3) Hiç satır üretmemiş eşleşen makaleler de kaybolmasın
+    present_cited_ids = {r["cited_work_id"] for r in rows}
+    for wid, w in works_by_id.items():
+        if short_openalex_id(wid) not in present_cited_ids:
+            rows.append(
+                {
+                    "citation_scope": "no_internal_match",
+                    "citing_work_title": "",
+                    "citing_authors": "",
+                    "citing_work_id": "",
+                    "citing_year": "",
+                    "cited_work_title": w.get("title") or "",
+                    "cited_authors": "; ".join(extract_authors(w)),
+                    "cited_work_id": short_openalex_id(wid),
+                    "cited_year": w.get("publication_year") or "",
+                }
+            )
+
+    return works_by_id, title_to_id, pair_counts, self_citations, rows
+
+
+def records_to_csv_bytes(records: list[dict]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES)
+    writer.writeheader()
+    writer.writerows(records)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def main() -> None:
+    inject_analytics()
+
+    if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
+        st.title("kuantum kulr Atıf Analizi")
+        include_external = st.checkbox(
+            "Dışarıdan atıf yapan makaleleri de ayrı satır olarak ekle",
+            value=True,
         )
-
-        external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
-        if not external_df.empty:
-            coauthor_map = (
-                external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"]
-                .agg(lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar")
+        if st.button("OpenAlex Atıf Analizini Çalıştır"):
+            works_by_id, title_to_id, pair_counts, self_citations, rows = (
+                run_citation_analysis(TITLES, include_external=include_external)
             )
-            counts = external_df["Atıf Veren Yazar"].value_counts()
-            top15_df = pd.DataFrame({
-                "Yazar": counts.head(15).index,
-                "Atıf Sayısı": counts.head(15).values.astype(int),
-            })
-            top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
-
-            other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
-
-            st.subheader("En Çok Atıf Veren Yazarlar (OpenAlex, Öz-Atıf Hariç)")
-            st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
-            render_red_bar_chart(top15_df)
-
-            summary_row = {
-                "Kaynak": "OpenAlex",
-                "İncelenen Eser": len(work_ids),
-                "Atıf Veren Makale": len(citing_work_ids),
-                "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
-                "Eşsiz Dış Yazar": int(counts.shape[0]),
-                "İlk 15 Dışı Satır Toplamı": other_total,
-                "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
+            st.session_state["kuantum_kulr_rows"] = {
+                "matched_count": len(works_by_id),
+                "unmatched_titles": [t for t in TITLES if t not in title_to_id],
+                "pair_counts": pair_counts,
+                "self_citations": self_citations,
+                "rows": rows,
             }
-            if scholar_total > 0:
-                summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
-                summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - len(citing_work_ids)
 
-            summary_df = pd.DataFrame([summary_row])
-            st.subheader("Özet Satırı")
-            st.dataframe(summary_df, use_container_width=True)
-
-        if uploaded_csv is not None:
-            extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
-            st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
-            st.caption(
-                "Not: Bu kayıtlar ana OpenAlex verisine karıştırılmaz; yazar ID'si içermediğinden "
-                "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
+        data = st.session_state.get("kuantum_kulr_rows")
+        if data:
+            st.subheader("Liste İçi Yazar -> Yazar Atıfları")
+            st.table(
+                [
+                    {"Kaynak Yazar": s, "Hedef Yazar": d, "Atıf": c}
+                    for (s, d), c in data["pair_counts"].most_common()
+                ]
             )
-            if not extra_df.empty:
-                st.dataframe(extra_df, use_container_width=True)
-            else:
-                st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
-    else:
-        st.info("Eser ID'leri üzerinden de atıf veren kayıt dönmedi.")
+            st.subheader("Öz-Atıf (Aynı Yazar) Sayıları")
+            st.table(
+                [
+                    {"Yazar": a, "Öz-Atıf": c}
+                    for a, c in data["self_citations"].most_common()
+                ]
+            )
+
+            st.subheader("Hangi Makale Hangisine Atıf Yapmış? (Satır Bazlı CSV)")
+            st.dataframe(data["rows"], use_container_width=True)
+            st.download_button(
+                label="Atıf Eşleşmelerini CSV İndir",
+                data=records_to_csv_bytes(data["rows"]),
+                file_name="kuantum_kulr_atif_eslesmeleri.csv",
+                mime="text/csv",
+            )
+
+            if data["unmatched_titles"]:
+                with st.expander("Eşleşmeyen Başlıklar"):
+                    for t in data["unmatched_titles"]:
+                        st.write(f"- {t}")
+        return
+
+    _, _, pair_counts, self_citations, rows = run_citation_analysis(
+        TITLES, include_external=True
+    )
+    with open("kuantum_kulr_atif_eslesmeleri.csv", "wb") as f:
+        f.write(records_to_csv_bytes(rows))
+    print(f"Toplam satır: {len(rows)} -> kuantum_kulr_atif_eslesmeleri.csv")
+
+
+if __name__ == "__main__":
+    main()
