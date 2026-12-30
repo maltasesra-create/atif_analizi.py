@@ -1,8 +1,15 @@
+from collections import Counter
+import json
 import time
 import urllib.parse
 import urllib.request
-import json
-from collections import Counter
+
+try:
+    import streamlit as st
+    import streamlit.components.v1 as components
+except ImportError:
+    st = None
+    components = None
 
 TITLES = [
     "Low-Carbon Economic Growth and Bio-Renewable Energy Efficiency in Top High-Income European Union (EU) Countries: Role of Bank-Based Financial Development",
@@ -24,10 +31,24 @@ TITLES = [
 
 HEADERS = {"User-Agent": "mailto:research-check@example.org"}
 
+
+def inject_analytics() -> None:
+    """Streamlit Secrets içindeki ANALYTICS_HTML bloğunu sayfaya enjekte eder."""
+    if st is None or components is None:
+        return
+    try:
+        analytics_html = st.secrets.get("ANALYTICS_HTML", "")
+    except Exception:
+        analytics_html = ""
+    if analytics_html:
+        components.html(analytics_html, height=0, width=0)
+
+
 def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
 
 def search_work(title: str):
     q = urllib.parse.quote(title)
@@ -36,54 +57,87 @@ def search_work(title: str):
     results = data.get("results", [])
     return results[0] if results else None
 
+
 def get_work_by_id(openalex_id: str):
     short_id = openalex_id.rstrip("/").split("/")[-1]
     url = f"https://api.openalex.org/works/{short_id}"
     return fetch_json(url)
 
-works_by_id = {}
-title_to_id = {}
 
-for t in TITLES:
-    w = search_work(t)
-    if w:
-        wid = w["id"]
-        works_by_id[wid] = w
-        title_to_id[t] = wid
-    time.sleep(0.15)
+def run_citation_analysis(titles: list[str]):
+    works_by_id = {}
+    title_to_id = {}
 
-# İsteğe bağlı: kaynakça içindeki eserleri de çekip (ilk N adet) yazarlarını görmek isterseniz
-ref_cache = {}
-pair_counts = Counter()
-self_citations = Counter()
+    for t in titles:
+        w = search_work(t)
+        if w:
+            wid = w["id"]
+            works_by_id[wid] = w
+            title_to_id[t] = wid
+        time.sleep(0.15)
 
-for src_id, src_work in works_by_id.items():
-    src_authors = [
-        a["author"]["display_name"]
-        for a in src_work.get("authorships", [])
-        if a.get("author")
-    ]
-    ref_ids = src_work.get("referenced_works", [])
+    pair_counts = Counter()
+    self_citations = Counter()
 
-    # 1) Doğrudan bu listedeki makalelere verilen atıflar
-    for dst_id in ref_ids:
-        if dst_id in works_by_id:
-            dst_authors = [
-                a["author"]["display_name"]
-                for a in works_by_id[dst_id].get("authorships", [])
-                if a.get("author")
-            ]
-            for sa in src_authors:
-                for da in dst_authors:
-                    if sa == da:
-                        self_citations[sa] += 1
-                    else:
-                        pair_counts[(sa, da)] += 1
+    for src_id, src_work in works_by_id.items():
+        src_authors = [
+            a["author"]["display_name"]
+            for a in src_work.get("authorships", [])
+            if a.get("author")
+        ]
+        ref_ids = src_work.get("referenced_works", [])
 
-print("=== LİSTE İÇİ YAZAR -> YAZAR ATIFLARI ===")
-for (src_a, dst_a), cnt in pair_counts.most_common():
-    print(f"{src_a}  --->  {dst_a}  ({cnt})")
+        # 1) Doğrudan bu listedeki makalelere verilen atıflar
+        for dst_id in ref_ids:
+            if dst_id in works_by_id:
+                dst_authors = [
+                    a["author"]["display_name"]
+                    for a in works_by_id[dst_id].get("authorships", [])
+                    if a.get("author")
+                ]
+                for sa in src_authors:
+                    for da in dst_authors:
+                        if sa == da:
+                            self_citations[sa] += 1
+                        else:
+                            pair_counts[(sa, da)] += 1
 
-print("\n=== ÖZ-ATIF (AYNI YAZAR) SAYILARI ===")
-for author, cnt in self_citations.most_common():
-    print(f"{author}: {cnt}")
+    return works_by_id, title_to_id, pair_counts, self_citations
+
+
+def main() -> None:
+    inject_analytics()
+
+    if st is not None and getattr(st, "runtime", None) and st.runtime.exists():
+        st.title("kuantum kulr Atıf Analizi")
+        if st.button("OpenAlex Atıf Analizini Çalıştır"):
+            _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+            st.subheader("Liste İçi Yazar -> Yazar Atıfları")
+            st.table(
+                [
+                    {"Kaynak Yazar": src_a, "Hedef Yazar": dst_a, "Atıf": cnt}
+                    for (src_a, dst_a), cnt in pair_counts.most_common()
+                ]
+            )
+            st.subheader("Öz-Atıf (Aynı Yazar) Sayıları")
+            st.table(
+                [
+                    {"Yazar": author, "Öz-Atıf": cnt}
+                    for author, cnt in self_citations.most_common()
+                ]
+            )
+        return
+
+    _, _, pair_counts, self_citations = run_citation_analysis(TITLES)
+
+    print("=== LİSTE İÇİ YAZAR -> YAZAR ATIFLARI ===")
+    for (src_a, dst_a), cnt in pair_counts.most_common():
+        print(f"{src_a}  --->  {dst_a}  ({cnt})")
+
+    print("\n=== ÖZ-ATIF (AYNI YAZAR) SAYILARI ===")
+    for author, cnt in self_citations.most_common():
+        print(f"{author}: {cnt}")
+
+
+if __name__ == "__main__":
+    main()
