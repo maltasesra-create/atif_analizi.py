@@ -6,7 +6,7 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
-st.caption("kuantum kulr atıf analizi — 429 korumalı ve oturum önbellekli sürüm")
+st.caption("Akademik eser ve atıf dağılımı incelemesi")
 
 HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 
@@ -26,9 +26,9 @@ inject_analytics()
 def _wait_429(response, attempt: int):
     retry_after = response.headers.get("Retry-After")
     if retry_after and retry_after.isdigit():
-        time.sleep(min(int(retry_after), 25))
+        time.sleep(min(int(retry_after), 6))
     else:
-        time.sleep(3 * (attempt + 1))
+        time.sleep(2 * (attempt + 1))
 
 
 def _get_json(url: str, params: dict, timeout: int = 30, raise_on_error: bool = False) -> dict:
@@ -206,8 +206,8 @@ authors = []
 if author_query.strip():
     try:
         authors = search_authors(author_query)
-    except Exception as exc:
-        st.warning(f"Yazar araması geçici olarak engellendi (429/ağ): {exc}")
+    except Exception:
+        st.warning("Veri kaynağı şu an yanıt veremiyor; lütfen biraz sonra tekrar deneyin.")
         if "last_report" not in st.session_state:
             st.stop()
 
@@ -222,8 +222,8 @@ if authors:
     try:
         with st.spinner("Yazar eserleri çekiliyor..."):
             author_works = fetch_author_works(author_id, max_works)
-    except Exception as exc:
-        st.warning(f"Eserler alınamadı: {exc}")
+    except Exception:
+        st.warning("Eser listesi şu an alınamadı; lütfen daha sonra tekrar deneyin.")
         author_works = []
 
     work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
