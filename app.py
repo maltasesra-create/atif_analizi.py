@@ -9,7 +9,7 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
-st.caption("Akademik eser, endeks (h / i10) ve manuel okuma kıyas incelemesi")
+st.caption("Akademik eser, tür ayrımı, endeks (h / i10) ve manuel okuma kıyas incelemesi")
 
 S2_BASE = "https://api.semanticscholar.org/graph/v1"
 
@@ -122,6 +122,49 @@ def compute_h_i10(citation_counts: list[int]) -> tuple[int, int]:
             break
     i10_idx = sum(1 for c in counts if c >= 10)
     return h_idx, i10_idx
+
+
+def map_work_type(work: dict) -> tuple[str, str]:
+    raw_type = str(work.get("type") or "").strip().lower()
+    loc = work.get("primary_location") or {}
+    source = loc.get("source") or {}
+    source_type = str(source.get("type") or "").strip().lower()
+    venue_name = str(source.get("display_name") or "").lower()
+
+    is_conf = (
+        raw_type in {"proceedings-article", "conference-paper"}
+        or source_type == "conference"
+        or any(
+            k in venue_name
+            for k in (
+                "proceedings",
+                "conference",
+                "symposium",
+                "congress",
+                "kongre",
+                "sempozyum",
+                "bildiri",
+            )
+        )
+    )
+    if is_conf:
+        return "Kongre/Bildiri", raw_type or source_type
+
+    mapping = {
+        "article": "Makale",
+        "review": "Derleme/Review",
+        "book": "Kitap",
+        "book-chapter": "Kitap Bölümü",
+        "dissertation": "Tez",
+        "thesis": "Tez",
+        "preprint": "Ön Baskı",
+        "report": "Rapor",
+        "editorial": "Editoryal",
+        "letter": "Mektup/Not",
+    }
+    if raw_type in mapping:
+        return mapping[raw_type], raw_type
+    return ("Diğer/Bilinmiyor", raw_type)
 
 
 def _wait_429(response, attempt: int):
@@ -291,7 +334,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int, mailto: str, 
             "filter": f"cites:{chunk_filter}",
             "per-page": 200,
             "cursor": cursor,
-            "select": "id,doi,title,publication_year,open_access,authorships",
+            "select": "id,doi,title,publication_year,type,primary_location,open_access,authorships",
         }
         if mailto:
             params["mailto"] = mailto
@@ -412,6 +455,8 @@ def s2_build_report(
                             "Atıf Veren Kurum": "",
                             "Ülke": "",
                             "Açık Erişim": "",
+                            "Eser Türü": "Diğer/Bilinmiyor",
+                            "Ham Tür": "",
                             "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
                             "Eski Ortak Yazar mı?": "Evet" if aid in coauthor_ids else "Hayır",
                             "Yıl": year,
@@ -536,11 +581,11 @@ def render_yearly_citations_chart(df: pd.DataFrame, source_label: str, mode: str
         dedup_col = "DOI" if "DOI" in work_df.columns else "Atıf Veren Makale"
         base_df = work_df.drop_duplicates(subset=[dedup_col, "Atıf Veren Makale", "Yıl_num"])
         metric_col = "Atıf Veren Makale Sayısı"
-        caption = "Tekil atıf veren makale (DOI/başlık + yıl) bazında hesaplanır; boş/geçersiz yıllar hariçtir."
+        caption = "Tekil atıf veren eser (DOI/başlık + yıl) bazında hesaplanır; boş/geçersiz yıllar hariçtir."
     else:
         base_df = work_df
         metric_col = "Atıf Satırı Sayısı"
-        caption = "Yazar × makale satırı bazında hesaplanır; boş/geçersiz yıllar hariçtir."
+        caption = "Yazar × eser satırı bazında hesaplanır; boş/geçersiz yıllar hariçtir."
 
     yearly_df = base_df.groupby("Yıl_num").size().reset_index(name=metric_col).sort_values("Yıl_num")
 
@@ -578,6 +623,7 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
     title_col = col_map.get("atıf veren makale") or col_map.get("title") or col_map.get("article")
     year_col = col_map.get("yıl") or col_map.get("year")
     doi_col = col_map.get("doi")
+    type_col = col_map.get("eser türü") or col_map.get("type") or col_map.get(" tür")
     reads_col = col_map.get("reads") or col_map.get("okuma") or col_map.get("okunma") or col_map.get("views")
     cites_col = col_map.get("citations") or col_map.get("atıf") or col_map.get("alıntı")
 
@@ -593,6 +639,7 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
         row = {
             "Atıf Veren Yazar": raw_name,
             "Atıf Veren Kurum": str(r.get(aff_col) or "") if aff_col else "",
+            "Eser Türü": str(r.get(type_col) or "Diğer/Bilinmiyor") if type_col else "Diğer/Bilinmiyor",
             "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
             "Yıl": r.get(year_col) if year_col else "",
             "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
@@ -624,6 +671,7 @@ th {{ background: #f3f4f6; }}
 <body>
 <h2>Atıf Analizi Raporu</h2>
 <p><strong>Kaynak:</strong> {report.get('source', '')} | <strong>Profil ID:</strong> {report.get('author_id', '')} | <strong>Tarih:</strong> {report.get('generated_at', '')}</p>
+<p><em>Not: Eser türü etiketi kaynak meta-verisine dayanır; Google Scholar sınıflandırmasıyla birebir örtüşmeyebilir.</em></p>
 <h3>Özet</h3>
 {summary_html}
 <h3>Atıf Verenler (İlk 500 Satır)</h3>
@@ -666,12 +714,12 @@ yearly_mode = st.radio("Yıllık atıf grafiği sayım birimi", ["Tekil Makale",
 enable_s2_fallback = st.checkbox("OpenAlex yanıt vermezse Semantic Scholar yedeğini dene", value=True)
 show_debug = st.checkbox("Hata detaylarını göster", value=True)
 
-with st.expander("Metodoloji, Endeksler ve Okuma (ResearchGate) Notları"):
+with st.expander("Metodoloji, Tür Ayrımı ve Okuma (ResearchGate) Notları"):
     st.markdown(
+        "- **Eser türü:** OpenAlex `type` ve `primary_location.source` bilgisinden Makale, Kongre/Bildiri, Tez, Kitap/Bölüm, Ön Baskı olarak eşlenir; Google Scholar ile birebir örtüşmeyebilir.\n"
         "- **h-endeksi / i10-endeksi:** Taranan eserlerin atıf sayılarından hesaplanır; Google Scholar değerleri manuel kıyas içindir.\n"
         "- **Okuma oranı (Reads):** ResearchGate okuma verisi API ile çekilmez; atıf olmasa da okunan eserler için CSV veya manuel alanla ayrı tutulur.\n"
-        "- **Tekilleştirme:** Atıf satırları `DOI / Eser ID + normalize yazar adı` bazında tekilleştirilir.\n"
-        "- **Gizlilik:** Yüklenen CSV dosyaları yalnızca mevcut oturumda işlenir."
+        "- **Tekilleştirme:** Atıf satırları `DOI / Eser ID + normalize yazar adı` bazında tekilleştirilir."
     )
 
 with st.expander("Google Scholar & ResearchGate Manuel Kıyas / CSV Kontrolü (İsteğe Bağlı)"):
@@ -824,6 +872,7 @@ if active_source == "openalex" and authors:
                         w_title = w.get("title") or ""
                         year = w.get("publication_year") or ""
                         oa_status = ((w.get("open_access") or {}).get("oa_status") or "")
+                        work_type_tr, work_type_raw = map_work_type(w)
                         work_url = f"https://doi.org/{doi_raw}" if doi_raw else (w.get("id") or "")
 
                         for auth in w.get("authorships", []):
@@ -847,6 +896,8 @@ if active_source == "openalex" and authors:
                                         "Atıf Veren Kurum": aff_str,
                                         "Ülke": ", ".join(countries),
                                         "Açık Erişim": oa_status,
+                                        "Eser Türü": work_type_tr,
+                                        "Ham Tür": work_type_raw,
                                         "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
                                         "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
                                         "Yıl": year,
@@ -915,6 +966,8 @@ report = st.session_state.get("last_report")
 if report and report.get("rows"):
     source_label = report.get("source", "OpenAlex")
     df = pd.DataFrame(report["rows"])
+    if "Eser Türü" not in df.columns:
+        df["Eser Türü"] = "Diğer/Bilinmiyor"
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Taranan Eser Atıf Toplamı", int(report.get("total_work_citations", 0)))
@@ -942,7 +995,7 @@ if report and report.get("rows"):
         st.session_state["blocklist_authors"] = blocked_authors
         st.session_state["blocklist_institutions"] = blocked_insts
 
-    f_col1, f_col2, f_col3 = st.columns(3)
+    f_col1, f_col2, f_col3, f_col4 = st.columns(4)
     search_text = f_col1.text_input("Tabloda yazar / makale / kurum ara", value="")
     years_valid = sorted(
         {int(y) for y in pd.to_numeric(df["Yıl"], errors="coerce").dropna() if 1900 <= int(y) <= 2100}
@@ -951,7 +1004,12 @@ if report and report.get("rows"):
         year_range = f_col2.select_slider("Yıl aralığı", options=years_valid, value=(years_valid[0], years_valid[-1]))
     else:
         year_range = None
-    only_oa = f_col3.checkbox("Yalnızca açık erişim (OA)", value=False)
+    selected_types = f_col3.multiselect(
+        "Eser türü",
+        options=sorted(df["Eser Türü"].dropna().unique().tolist()),
+        default=[],
+    )
+    only_oa = f_col4.checkbox("Yalnızca açık erişim (OA)", value=False)
 
     filtered_df = df.copy()
     if hide_self_citations:
@@ -973,6 +1031,8 @@ if report and report.get("rows"):
     if year_range:
         y_num = pd.to_numeric(filtered_df["Yıl"], errors="coerce")
         filtered_df = filtered_df[(y_num >= year_range[0]) & (y_num <= year_range[1])]
+    if selected_types:
+        filtered_df = filtered_df[filtered_df["Eser Türü"].isin(selected_types)]
     if only_oa and "Açık Erişim" in filtered_df.columns:
         filtered_df = filtered_df[
             filtered_df["Açık Erişim"].astype(str).str.lower().isin({"gold", "green", "hybrid", "bronze", "diamond"})
@@ -1003,6 +1063,10 @@ if report and report.get("rows"):
         top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
         other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
 
+        dedup_works_df = filtered_df.drop_duplicates(subset=["DOI", "Atıf Veren Makale"])
+        type_counts = dedup_works_df["Eser Türü"].value_counts().to_dict()
+        type_summary_str = ", ".join(f"{k}: {v}" for k, v in type_counts.items())
+
         summary_row = {
             "Kaynak": source_label,
             "Tarama Zamanı": report.get("generated_at", ""),
@@ -1012,6 +1076,7 @@ if report and report.get("rows"):
             "h-endeksi (Eser)": int(report.get("h_index", 0)),
             "i10-endeksi (Eser)": int(report.get("i10_index", 0)),
             "Atıf Veren Makale": report["citing_work_count"],
+            "Tür Kırılımı (Tekil Eser)": type_summary_str,
             "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
             "Eşsiz Dış Yazar": int(counts.shape[0]),
             "İlk 15 Dışı Satır Toplamı": other_total,
