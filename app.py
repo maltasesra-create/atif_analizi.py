@@ -8,85 +8,135 @@ st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
 st.caption("Akademik eser ve atıf dağılımı incelemesi")
 
-HEADERS = {"User-Agent": "mailto:ornek@eposta.com"}
 S2_BASE = "https://api.semanticscholar.org/graph/v1"
 
 
-def inject_analytics():
+def get_secret(key: str, default: str = "") -> str:
     try:
-        analytics_html = st.secrets.get("ANALYTICS_HTML", "")
+        val = st.secrets.get(key, default)
+        return str(val).strip() if val is not None else default
     except Exception:
-        analytics_html = ""
-    if analytics_html and str(analytics_html).strip():
-        components.html(str(analytics_html), height=0, width=0)
+        return default
+
+
+OPENALEX_MAILTO = get_secret("OPENALEX_MAILTO", "research@example.org")
+OPENALEX_API_KEY = get_secret("OPENALEX_API_KEY", "")
+S2_API_KEY = get_secret("S2_API_KEY", "")
+
+
+def inject_analytics():
+    analytics_html = get_secret("ANALYTICS_HTML", "")
+    if analytics_html:
+        components.html(analytics_html, height=0, width=0)
 
 
 inject_analytics()
 
 
 def _wait_429(response, attempt: int):
-    retry_after = response.headers.get("Retry-After")
+    retry_after = response.headers.get("Retry-After") if response is not None else None
     if retry_after and retry_after.isdigit():
-        time.sleep(min(int(retry_after), 6))
+        time.sleep(min(int(retry_after), 8))
     else:
-        time.sleep(2 * (attempt + 1))
+        time.sleep(min(2 * (attempt + 1), 8))
 
 
 def _get_json(
     url: str,
-    params: dict,
-    timeout: int = 15,
+    params: dict | None = None,
+    timeout: int = 18,
     raise_on_error: bool = False,
     headers: dict | None = None,
-    retries: int = 2,
+    retries: int = 3,
 ) -> dict:
     last_exc = None
-    req_headers = headers if headers is not None else HEADERS
+    req_headers = dict(headers) if headers is not None else {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
+    req_params = dict(params) if params is not None else {}
+
     for attempt in range(retries):
         try:
-            r = requests.get(url, params=params, headers=req_headers, timeout=timeout)
+            r = requests.get(url, params=req_params, headers=req_headers, timeout=timeout)
             if r.status_code == 429:
                 last_exc = requests.HTTPError(f"429 Too Many Requests: {url}", response=r)
                 _wait_429(r, attempt)
                 continue
+            if r.status_code in (500, 502, 503, 504):
+                last_exc = requests.HTTPError(f"{r.status_code} Server Error: {url}", response=r)
+                time.sleep(min(1.5 * (attempt + 1), 6))
+                continue
             r.raise_for_status()
-            return r.json()
+            payload = r.json()
+            return payload if isinstance(payload, dict) else {}
         except Exception as exc:
             last_exc = exc
-            time.sleep(0.6 * (attempt + 1))
+            time.sleep(0.8 * (attempt + 1))
+
     if raise_on_error and last_exc is not None:
         raise last_exc
     return {}
 
 
+def openalex_headers() -> dict:
+    return {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
+
+
+def openalex_params(base: dict) -> dict:
+    p = dict(base)
+    if OPENALEX_MAILTO:
+        p.setdefault("mailto", OPENALEX_MAILTO)
+    if OPENALEX_API_KEY:
+        p["api_key"] = OPENALEX_API_KEY
+    return p
+
+
+def s2_headers() -> dict:
+    h = {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
+    if S2_API_KEY:
+        h["x-api-key"] = S2_API_KEY
+    return h
+
+
 @st.cache_data(ttl=7200, show_spinner=False)
-def search_authors(query: str):
+def search_authors(query: str, mailto: str, api_key: str):
+    params = {"search": query.strip(), "per-page": 5}
+    if mailto:
+        params["mailto"] = mailto
+    if api_key:
+        params["api_key"] = api_key
     data = _get_json(
         "https://api.openalex.org/authors",
-        params={"search": query.strip(), "per-page": 5},
-        timeout=12,
+        params=params,
+        timeout=15,
         raise_on_error=True,
+        headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
     )
     return data.get("results", [])
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
-def fetch_author_works(author_id: str, max_works: int):
+def fetch_author_works(author_id: str, max_works: int, mailto: str, api_key: str):
     works = []
     cursor = "*"
     while len(works) < max_works and cursor:
         page_size = min(200, max_works - len(works))
+        params = {
+            "filter": f"author.id:{author_id}",
+            "sort": "cited_by_count:desc",
+            "per-page": page_size,
+            "cursor": cursor,
+            "select": "id,title,publication_year,cited_by_count,authorships",
+        }
+        if mailto:
+            params["mailto"] = mailto
+        if api_key:
+            params["api_key"] = api_key
+
         data = _get_json(
             "https://api.openalex.org/works",
-            params={
-                "filter": f"author.id:{author_id}",
-                "sort": "cited_by_count:desc",
-                "per-page": page_size,
-                "cursor": cursor,
-                "select": "id,title,publication_year,cited_by_count,authorships",
-            },
-            timeout=18,
+            params=params,
+            timeout=20,
             raise_on_error=True,
+            headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
         )
         batch = data.get("results", [])
         if not batch:
@@ -98,23 +148,30 @@ def fetch_author_works(author_id: str, max_works: int):
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
-def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
+def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int, mailto: str, api_key: str):
     results = []
     cursor = "*"
     pages = 0
     chunk_filter = "|".join(chunk_ids)
 
     while cursor and pages < max_pages_per_chunk:
+        params = {
+            "filter": f"cites:{chunk_filter}",
+            "per-page": 200,
+            "cursor": cursor,
+            "select": "id,title,publication_year,authorships",
+        }
+        if mailto:
+            params["mailto"] = mailto
+        if api_key:
+            params["api_key"] = api_key
+
         data = _get_json(
             "https://api.openalex.org/works",
-            params={
-                "filter": f"cites:{chunk_filter}",
-                "per-page": 200,
-                "cursor": cursor,
-                "select": "id,title,publication_year,authorships",
-            },
-            timeout=18,
+            params=params,
+            timeout=20,
             raise_on_error=False,
+            headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
         )
         batch = data.get("results", [])
         if not batch:
@@ -127,30 +184,43 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int):
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
-def s2_search_authors(query: str):
+def s2_search_authors(query: str, api_key: str):
+    headers = {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
+    if api_key:
+        headers["x-api-key"] = api_key
     data = _get_json(
         f"{S2_BASE}/author/search",
         params={"query": query.strip(), "limit": 5, "fields": "authorId,name,paperCount,citationCount"},
-        timeout=12,
+        timeout=15,
         raise_on_error=True,
-        headers={"User-Agent": HEADERS["User-Agent"]},
-        retries=1,
+        headers=headers,
+        retries=3 if api_key else 2,
     )
     return data.get("data", [])
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
-def s2_build_report(author_id: str, author_name: str, max_works: int, max_citations_per_paper: int = 50):
+def s2_build_report(
+    author_id: str,
+    author_name: str,
+    max_works: int,
+    api_key: str,
+    max_citations_per_paper: int = 50,
+):
+    headers = {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
+    if api_key:
+        headers["x-api-key"] = api_key
+
     papers_resp = _get_json(
         f"{S2_BASE}/author/{author_id}/papers",
         params={
             "limit": min(100, max_works),
             "fields": "paperId,title,year,citationCount,authors",
         },
-        timeout=15,
+        timeout=18,
         raise_on_error=True,
-        headers={"User-Agent": HEADERS["User-Agent"]},
-        retries=1,
+        headers=headers,
+        retries=3 if api_key else 2,
     )
     papers = papers_resp.get("data", [])[:max_works]
     if not papers:
@@ -173,10 +243,10 @@ def s2_build_report(author_id: str, author_name: str, max_works: int, max_citati
         cit_resp = _get_json(
             f"{S2_BASE}/paper/{pid}/citations",
             params={"limit": max_citations_per_paper, "fields": "paperId,title,year,authors"},
-            timeout=15,
+            timeout=18,
             raise_on_error=False,
-            headers={"User-Agent": HEADERS["User-Agent"]},
-            retries=1,
+            headers=headers,
+            retries=2,
         )
         for item in cit_resp.get("data") or []:
             citing = item.get("citingPaper") or {}
@@ -189,14 +259,16 @@ def s2_build_report(author_id: str, author_name: str, max_works: int, max_citati
                 name = a.get("name")
                 aid = a.get("authorId")
                 if name:
-                    rows.append({
-                        "Atıf Veren Yazar": name,
-                        "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
-                        "Eski Ortak Yazar mı?": "Evet" if aid in coauthor_ids else "Hayır",
-                        "Yıl": year,
-                        "Atıf Veren Makale": title,
-                    })
-        time.sleep(0.35)
+                    rows.append(
+                        {
+                            "Atıf Veren Yazar": name,
+                            "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
+                            "Eski Ortak Yazar mı?": "Evet" if aid in coauthor_ids else "Hayır",
+                            "Yıl": year,
+                            "Atıf Veren Makale": title,
+                        }
+                    )
+        time.sleep(0.4 if api_key else 1.0)
 
     if not rows:
         return None
@@ -238,13 +310,70 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
             )
             .properties(height=520)
         )
-        st.altair_chart(chart, use_container_width=True)
+        st.altair_chart(chart, width="stretch")
     except Exception:
         series = top15_df.set_index("Yazar")["Atıf Sayısı"]
         st.bar_chart(series, color="#dc2626")
 
 
+def render_yearly_citations_chart(df: pd.DataFrame, source_label: str, mode: str = "Tekil Makale"):
+    if "Yıl" not in df.columns or df.empty:
+        return
+
+    work_df = df.copy()
+    work_df["Yıl_num"] = pd.to_numeric(work_df["Yıl"], errors="coerce")
+    work_df = work_df.dropna(subset=["Yıl_num"])
+    work_df["Yıl_num"] = work_df["Yıl_num"].astype(int)
+    work_df = work_df[(work_df["Yıl_num"] >= 1900) & (work_df["Yıl_num"] <= 2100)]
+
+    if work_df.empty:
+        st.info("Yıllara göre grafik için geçerli yıl verisi bulunamadı.")
+        return
+
+    if mode == "Tekil Makale":
+        base_df = work_df.drop_duplicates(subset=["Atıf Veren Makale", "Yıl_num"])
+        metric_col = "Atıf Veren Makale Sayısı"
+        yearly_df = (
+            base_df.groupby("Yıl_num")
+            .size()
+            .reset_index(name=metric_col)
+            .sort_values("Yıl_num")
+        )
+        caption = "Tekil atıf veren makale (başlık + yıl) bazında hesaplanır; boş/geçersiz yıllar hariçtir."
+    else:
+        metric_col = "Atıf Satırı Sayısı"
+        yearly_df = (
+            work_df.groupby("Yıl_num")
+            .size()
+            .reset_index(name=metric_col)
+            .sort_values("Yıl_num")
+        )
+        caption = "Yazar × makale satırı bazında hesaplanır; boş/geçersiz yıllar hariçtir."
+
+    st.subheader(f"Yıllara Göre Atıf İstatistiği ({source_label})")
+    st.caption(caption)
+
+    try:
+        import altair as alt
+
+        chart = (
+            alt.Chart(yearly_df)
+            .mark_bar(color="#b91c1c")
+            .encode(
+                x=alt.X("Yıl_num:O", title="Yıl"),
+                y=alt.Y(f"{metric_col}:Q", title=metric_col),
+                tooltip=["Yıl_num", metric_col],
+            )
+            .properties(height=360)
+        )
+        st.altair_chart(chart, width="stretch")
+    except Exception:
+        series = yearly_df.set_index("Yıl_num")[metric_col]
+        st.bar_chart(series, color="#b91c1c")
+
+
 def normalize_uploaded_csv(uploaded_file, author_query: str):
+    uploaded_file.seek(0)
     ext_df = pd.read_csv(uploaded_file)
     if ext_df.empty:
         return pd.DataFrame()
@@ -270,23 +399,36 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
         if not raw_name:
             continue
         is_self = bool(author_norm and author_norm in raw_name.lower())
-        rows_out.append({
-            "Atıf Veren Yazar": raw_name,
-            "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
-            "Yıl": r.get(year_col) if year_col else "",
-            "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
-        })
+        rows_out.append(
+            {
+                "Atıf Veren Yazar": raw_name,
+                "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
+                "Yıl": r.get(year_col) if year_col else "",
+                "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
+            }
+        )
     return pd.DataFrame(rows_out).drop_duplicates()
+
+
+def clear_all_state():
+    for k in ("last_report", "authors_cache", "s2_authors_cache", "last_query", "last_error"):
+        st.session_state.pop(k, None)
 
 
 author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltas Cagil")
 max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 1)
+yearly_mode = st.radio(
+    "Yıllık atıf grafiği sayım birimi",
+    ["Tekil Makale", "Satır (Yazar×Makale)"],
+    horizontal=True,
+)
 enable_s2_fallback = st.checkbox(
     "OpenAlex yanıt vermezse Semantic Scholar yedeğini dene",
     value=True,
 )
+show_debug = st.checkbox("Hata detaylarını göster", value=True)
 
 with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
     scholar_total = st.number_input(
@@ -303,33 +445,52 @@ with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İste
 col_run, col_clear = st.columns([2, 1])
 run_scan = col_run.button("Analizi Başlat / Yenile", type="primary")
 if col_clear.button("Önceki Raporu Temizle"):
+    clear_all_state()
+    st.rerun()
+
+query_clean = author_query.strip()
+if st.session_state.get("last_query") and st.session_state["last_query"] != query_clean and run_scan:
+    clear_all_state()
+
+if run_scan and query_clean:
+    st.session_state["last_query"] = query_clean
     st.session_state.pop("last_report", None)
-    st.session_state.pop("authors_cache", None)
-    st.session_state.pop("s2_authors_cache", None)
+    st.session_state.pop("last_error", None)
 
-active_source = "openalex"
-authors = []
-
-if run_scan and author_query.strip():
     try:
-        authors = search_authors(author_query)
+        authors = search_authors(query_clean, OPENALEX_MAILTO, OPENALEX_API_KEY)
         st.session_state["authors_cache"] = authors
+        st.session_state.pop("s2_authors_cache", None)
         st.session_state["active_source"] = "openalex"
-    except Exception:
+        if not authors:
+            st.info("OpenAlex'te bu isimle eşleşen profil bulunamadı.")
+    except Exception as exc:
+        st.session_state["authors_cache"] = []
+        st.session_state["last_error"] = f"OpenAlex arama hatası: {exc}"
         st.warning("OpenAlex şu an yanıt vermiyor; lütfen biraz sonra tekrar deneyin.")
+        if show_debug:
+            st.code(st.session_state["last_error"])
+
         if enable_s2_fallback:
             try:
                 with st.spinner("Semantic Scholar yedek profil araması yapılıyor..."):
-                    s2_authors = s2_search_authors(author_query)
+                    s2_authors = s2_search_authors(query_clean, S2_API_KEY)
                 st.session_state["s2_authors_cache"] = s2_authors
                 st.session_state["active_source"] = "s2"
-            except Exception:
+                if not s2_authors:
+                    st.info("Semantic Scholar yedeğinde de eşleşen profil bulunamadı.")
+            except Exception as s2_exc:
+                st.session_state["s2_authors_cache"] = []
+                st.session_state["active_source"] = "none"
+                s2_err = f"Semantic Scholar arama hatası: {s2_exc}"
                 st.info("Semantic Scholar yedeği de şu an yanıt vermedi.")
-        authors = st.session_state.get("authors_cache", [])
-else:
-    authors = st.session_state.get("authors_cache", [])
-    active_source = st.session_state.get("active_source", "openalex")
+                if show_debug:
+                    st.code(s2_err)
+        else:
+            st.session_state["active_source"] = "none"
 
+active_source = st.session_state.get("active_source", "openalex")
+authors = st.session_state.get("authors_cache", [])
 s2_authors = st.session_state.get("s2_authors_cache", [])
 
 if active_source == "openalex" and authors:
@@ -343,9 +504,11 @@ if active_source == "openalex" and authors:
     if run_scan:
         try:
             with st.spinner("Yazar eserleri çekiliyor..."):
-                author_works = fetch_author_works(author_id, max_works)
-        except Exception:
+                author_works = fetch_author_works(author_id, max_works, OPENALEX_MAILTO, OPENALEX_API_KEY)
+        except Exception as exc:
             st.warning("Eser listesi şu an alınamadı; lütfen daha sonra tekrar deneyin.")
+            if show_debug:
+                st.code(f"OpenAlex eser çekme hatası: {exc}")
             author_works = []
 
         work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
@@ -366,7 +529,7 @@ if active_source == "openalex" and authors:
 
             for idx, chunk in enumerate(chunks, start=1):
                 status.text(f"Atıf grupları taranıyor: {idx} / {len(chunks)}")
-                citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk)
+                citing_works = fetch_citing_chunk(chunk, max_pages_per_chunk, OPENALEX_MAILTO, OPENALEX_API_KEY)
 
                 for w in citing_works:
                     wid = (w.get("id") or "").split("/")[-1]
@@ -379,13 +542,15 @@ if active_source == "openalex" and authors:
                         name = a_info.get("display_name")
                         aid = (a_info.get("id") or "").split("/")[-1]
                         if name:
-                            rows.append({
-                                "Atıf Veren Yazar": name,
-                                "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
-                                "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
-                                "Yıl": year,
-                                "Atıf Veren Makale": w_title,
-                            })
+                            rows.append(
+                                {
+                                    "Atıf Veren Yazar": name,
+                                    "Öz-Atıf mı?": "Evet" if aid == author_id else "Hayır",
+                                    "Eski Ortak Yazar mı?": "Evet" if aid in coauthors else "Hayır",
+                                    "Yıl": year,
+                                    "Atıf Veren Makale": w_title,
+                                }
+                            )
                 progress.progress(idx / len(chunks))
 
             status.empty()
@@ -397,8 +562,10 @@ if active_source == "openalex" and authors:
                     "citing_work_count": len(citing_work_ids),
                     "rows": rows,
                 }
+            else:
+                st.info("Bu yazar için atıf satırı üretilemedi.")
 
-elif s2_authors:
+elif active_source == "s2" and s2_authors:
     s2_options = {
         f"{a.get('name')} ({a.get('paperCount', 0)} eser, {a.get('citationCount', 0)} atıf)": a.get("authorId")
         for a in s2_authors
@@ -407,20 +574,26 @@ elif s2_authors:
     if s2_options:
         selected_s2_label = st.selectbox("Profil seçin (Semantic Scholar Yedek)", list(s2_options.keys()))
         s2_author_id = s2_options[selected_s2_label]
-        if run_scan:
-            with st.spinner("Semantic Scholar üzerinden özet atıf raporu hazırlanıyor..."):
-                s2_report = s2_build_report(s2_author_id, selected_s2_label, max_works)
-            if s2_report:
-                st.session_state["last_report"] = s2_report
-            else:
-                st.info("Semantic Scholar yedeğinden yeterli atıf satırı dönmedi.")
+        run_s2_report = st.button("Semantic Scholar Raporunu Oluştur")
+        if run_scan or run_s2_report:
+            try:
+                with st.spinner("Semantic Scholar üzerinden özet atıf raporu hazırlanıyor..."):
+                    s2_report = s2_build_report(s2_author_id, selected_s2_label, max_works, S2_API_KEY)
+                if s2_report:
+                    st.session_state["last_report"] = s2_report
+                else:
+                    st.info("Semantic Scholar yedeğinden yeterli atıf satırı dönmedi.")
+            except Exception as s2_rep_exc:
+                st.warning("Semantic Scholar rapor çekimi başarısız oldu.")
+                if show_debug:
+                    st.code(f"Semantic Scholar rapor hatası: {s2_rep_exc}")
 
 report = st.session_state.get("last_report")
 if report and report.get("rows"):
     source_label = report.get("source", "OpenAlex")
     df = pd.DataFrame(report["rows"])
     st.subheader(f"Atıf Verenler ({source_label} — İsim İsim)")
-    st.dataframe(df, use_container_width=True)
+    st.dataframe(df, width="stretch")
 
     safe_source = source_label.lower().split()[0]
     st.download_button(
@@ -430,6 +603,8 @@ if report and report.get("rows"):
         mime="text/csv",
     )
 
+    render_yearly_citations_chart(df, source_label, mode=yearly_mode)
+
     external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
     if not external_df.empty:
         coauthor_map = (
@@ -437,10 +612,12 @@ if report and report.get("rows"):
             .agg(lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar")
         )
         counts = external_df["Atıf Veren Yazar"].value_counts()
-        top15_df = pd.DataFrame({
-            "Yazar": counts.head(15).index,
-            "Atıf Sayısı": counts.head(15).values.astype(int),
-        })
+        top15_df = pd.DataFrame(
+            {
+                "Yazar": counts.head(15).index,
+                "Atıf Sayısı": counts.head(15).values.astype(int),
+            }
+        )
         top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
 
         other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
@@ -464,7 +641,7 @@ if report and report.get("rows"):
 
         summary_df = pd.DataFrame([summary_row])
         st.subheader("Özet Satırı")
-        st.dataframe(summary_df, use_container_width=True)
+        st.dataframe(summary_df, width="stretch")
 
 if uploaded_csv is not None:
     extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
@@ -474,7 +651,7 @@ if uploaded_csv is not None:
         "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
     )
     if not extra_df.empty:
-        st.dataframe(extra_df, use_container_width=True)
+        st.dataframe(extra_df, width="stretch")
     else:
         st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
 
