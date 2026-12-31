@@ -9,7 +9,7 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Atıf Analizi", layout="wide")
 st.title("OpenAlex Akademisyen Atıf İnceleyici")
-st.caption("Akademik eser ve atıf dağılımı incelemesi")
+st.caption("Akademik eser, endeks (h / i10) ve manuel okuma kıyas incelemesi")
 
 S2_BASE = "https://api.semanticscholar.org/graph/v1"
 
@@ -110,6 +110,18 @@ def affiliation_matches(aff_text: str, query: str, ror_ids: set[str] | None = No
     if not tokens:
         return False
     return all(t in a_norm for t in tokens)
+
+
+def compute_h_i10(citation_counts: list[int]) -> tuple[int, int]:
+    counts = sorted([max(0, int(c or 0)) for c in citation_counts], reverse=True)
+    h_idx = 0
+    for idx, c in enumerate(counts, start=1):
+        if c >= idx:
+            h_idx = idx
+        else:
+            break
+    i10_idx = sum(1 for c in counts if c >= 10)
+    return h_idx, i10_idx
 
 
 def _wait_429(response, attempt: int):
@@ -313,7 +325,7 @@ def s2_search_authors(query: str, api_key: str):
         params={
             "query": query.strip(),
             "limit": 15,
-            "fields": "authorId,name,paperCount,citationCount,affiliations",
+            "fields": "authorId,name,paperCount,citationCount,hIndex,affiliations",
         },
         timeout=12,
         raise_on_error=True,
@@ -349,6 +361,8 @@ def s2_build_report(
     papers = papers_resp.get("data", [])[:max_works]
     if not papers:
         return None
+
+    h_calc, i10_calc = compute_h_i10([p.get("citationCount") or 0 for p in papers])
 
     coauthor_ids = set()
     for p in papers:
@@ -419,6 +433,9 @@ def s2_build_report(
         "work_count": len(papers),
         "total_fetched_works": len(papers),
         "citing_work_count": len(citing_paper_ids),
+        "h_index": h_calc,
+        "i10_index": i10_calc,
+        "total_work_citations": sum(int(p.get("citationCount") or 0) for p in papers),
         "rows": rows,
     }
 
@@ -561,6 +578,8 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
     title_col = col_map.get("atıf veren makale") or col_map.get("title") or col_map.get("article")
     year_col = col_map.get("yıl") or col_map.get("year")
     doi_col = col_map.get("doi")
+    reads_col = col_map.get("reads") or col_map.get("okuma") or col_map.get("okunma") or col_map.get("views")
+    cites_col = col_map.get("citations") or col_map.get("atıf") or col_map.get("alıntı")
 
     author_norm = normalize_text(author_query)
     rows_out = []
@@ -569,16 +588,21 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
         if not raw_name:
             continue
         is_self = bool(author_norm and author_norm in normalize_text(raw_name))
-        rows_out.append(
-            {
-                "Atıf Veren Yazar": raw_name,
-                "Atıf Veren Kurum": str(r.get(aff_col) or "") if aff_col else "",
-                "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
-                "Yıl": r.get(year_col) if year_col else "",
-                "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
-                "DOI": str(r.get(doi_col) or "") if doi_col else "",
-            }
-        )
+        reads_val = pd.to_numeric(r.get(reads_col), errors="coerce") if reads_col else None
+        cites_val = pd.to_numeric(r.get(cites_col), errors="coerce") if cites_col else None
+        row = {
+            "Atıf Veren Yazar": raw_name,
+            "Atıf Veren Kurum": str(r.get(aff_col) or "") if aff_col else "",
+            "İsim Eşleşmesi Öz-Atıf": "Evet" if is_self else "Hayır",
+            "Yıl": r.get(year_col) if year_col else "",
+            "Atıf Veren Makale": str(r.get(title_col) or "") if title_col else "",
+            "DOI": str(r.get(doi_col) or "") if doi_col else "",
+        }
+        if reads_col:
+            row["Okuma (Reads)"] = 0 if pd.isna(reads_val) else int(reads_val)
+        if cites_col:
+            row["Atıf (CSV)"] = 0 if pd.isna(cites_val) else int(cites_val)
+        rows_out.append(row)
     return pd.DataFrame(rows_out).drop_duplicates()
 
 
@@ -622,7 +646,7 @@ def clear_all_state():
         st.session_state.pop(k, None)
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="", placeholder="Örn: Ahmet Yılmaz")
+author_query = st.text_input("Akademisyen adı yazın", value="", placeholder="Örn: Esra Maltas Cagil")
 orcid_query = st.text_input("ORCID (isteğe bağlı, kesin eşleşme)", value="", placeholder="0000-0000-0000-0000")
 affiliation_query = st.text_input(
     "Kurum / Affiliation veya ROR referansı (isteğe bağlı)",
@@ -642,17 +666,33 @@ yearly_mode = st.radio("Yıllık atıf grafiği sayım birimi", ["Tekil Makale",
 enable_s2_fallback = st.checkbox("OpenAlex yanıt vermezse Semantic Scholar yedeğini dene", value=True)
 show_debug = st.checkbox("Hata detaylarını göster", value=True)
 
-with st.expander("Metodoloji, Kapsam ve Gizlilik Notları"):
+with st.expander("Metodoloji, Endeksler ve Okuma (ResearchGate) Notları"):
     st.markdown(
+        "- **h-endeksi / i10-endeksi:** Taranan eserlerin atıf sayılarından hesaplanır; Google Scholar değerleri manuel kıyas içindir.\n"
+        "- **Okuma oranı (Reads):** ResearchGate okuma verisi API ile çekilmez; atıf olmasa da okunan eserler için CSV veya manuel alanla ayrı tutulur.\n"
         "- **Tekilleştirme:** Atıf satırları `DOI / Eser ID + normalize yazar adı` bazında tekilleştirilir.\n"
-        "- **Eski ortak yazar:** Seçilen eser listesindeki yazar authorship kayıtlarından türetilir.\n"
-        "- **Endeks farkı:** Google Scholar kapsamı (tez, kitap, yerel dergi) OpenAlex ve Semantic Scholar'dan farklıdır.\n"
-        "- **Gizlilik:** Yüklenen CSV dosyaları yalnızca mevcut Streamlit oturumu içinde işlenir; kalıcı veritabanına yazılmaz."
+        "- **Gizlilik:** Yüklenen CSV dosyaları yalnızca mevcut oturumda işlenir."
     )
 
-with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
-    scholar_total = st.number_input("Google Scholar toplam atıf sayısı (yalnızca kıyas için)", min_value=0, step=1, value=0)
-    uploaded_csv = st.file_uploader("Ek atıf listesi CSV yükle (ana tabloya karışmaz)", type=["csv"])
+with st.expander("Google Scholar & ResearchGate Manuel Kıyas / CSV Kontrolü (İsteğe Bağlı)"):
+    g_col1, g_col2, g_col3 = st.columns(3)
+    scholar_total = g_col1.number_input("Google Scholar toplam atıf (Hepsi)", min_value=0, step=1, value=0)
+    scholar_h = g_col2.number_input("Google Scholar h-endeksi (Hepsi)", min_value=0, step=1, value=0)
+    scholar_i10 = g_col3.number_input("Google Scholar i10-endeksi (Hepsi)", min_value=0, step=1, value=0)
+
+    s_col1, s_col2, s_col3 = st.columns(3)
+    scholar_since_year = s_col1.number_input("Scholar alt dönem başlangıç yılı", min_value=1900, max_value=2100, step=1, value=2021)
+    scholar_since_total = s_col2.number_input("Scholar atıf (seçili yıldan beri)", min_value=0, step=1, value=0)
+    scholar_since_h = s_col3.number_input("Scholar h-endeksi (seçili yıldan beri)", min_value=0, step=1, value=0)
+
+    r_col1, r_col2 = st.columns(2)
+    rg_reads_total = r_col1.number_input("ResearchGate toplam okuma (Reads, manuel)", min_value=0, step=1, value=0)
+    rg_zero_cite_reads = r_col2.number_input("Atıfsız ama okunan eser sayısı (manuel)", min_value=0, step=1, value=0)
+
+    uploaded_csv = st.file_uploader(
+        "Ek atıf / okuma listesi CSV yükle (Reads / Okuma sütunu varsa ayrı özetlenir)",
+        type=["csv"],
+    )
 
 col_run, col_clear = st.columns([2, 1])
 run_scan = col_run.button("Analizi Başlat / Yenile", type="primary")
@@ -753,6 +793,9 @@ if active_source == "openalex" and authors:
 
             work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
             if work_ids:
+                h_calc, i10_calc = compute_h_i10([w.get("cited_by_count") or 0 for w in author_works])
+                total_work_citations = sum(int(w.get("cited_by_count") or 0) for w in author_works)
+
                 coauthors = set()
                 for w in author_works:
                     for auth in w.get("authorships", []):
@@ -824,6 +867,9 @@ if active_source == "openalex" and authors:
                         "work_count": len(work_ids),
                         "total_fetched_works": total_fetched_works,
                         "citing_work_count": len(citing_work_keys),
+                        "h_index": h_calc,
+                        "i10_index": i10_calc,
+                        "total_work_citations": total_work_citations,
                         "rows": rows,
                     }
                 else:
@@ -869,6 +915,16 @@ report = st.session_state.get("last_report")
 if report and report.get("rows"):
     source_label = report.get("source", "OpenAlex")
     df = pd.DataFrame(report["rows"])
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Taranan Eser Atıf Toplamı", int(report.get("total_work_citations", 0)))
+    m2.metric("h-endeksi (Eser Bazlı)", int(report.get("h_index", 0)))
+    m3.metric("i10-endeksi (Eser Bazlı)", int(report.get("i10_index", 0)))
+    if rg_reads_total > 0 and report.get("total_work_citations", 0) > 0:
+        ratio = rg_reads_total / report["total_work_citations"]
+        m4.metric("Okuma / Atıf (Manuel)", f"{ratio:.2f}x")
+    else:
+        m4.metric("Atıfsız Okunan Eser (Manuel)", int(rg_zero_cite_reads))
 
     with st.expander("Hariç Tutma Listesi (Blocklist — Yanlış Eşleşme Temizleme)"):
         blocked_authors = st.multiselect(
@@ -952,6 +1008,9 @@ if report and report.get("rows"):
             "Tarama Zamanı": report.get("generated_at", ""),
             "Referans Kurum": report.get("affiliation_ref", ""),
             "Taranan / Bulunan Eser": f"{report['work_count']} / {report.get('total_fetched_works', report['work_count'])}",
+            "Eser Atıf Toplamı": int(report.get("total_work_citations", 0)),
+            "h-endeksi (Eser)": int(report.get("h_index", 0)),
+            "i10-endeksi (Eser)": int(report.get("i10_index", 0)),
             "Atıf Veren Makale": report["citing_work_count"],
             "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
             "Eşsiz Dış Yazar": int(counts.shape[0]),
@@ -959,8 +1018,20 @@ if report and report.get("rows"):
             "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
         }
         if scholar_total > 0:
-            summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
-            summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - report["citing_work_count"]
+            summary_row["Google Scholar Atıf"] = int(scholar_total)
+            summary_row["Scholar - Taranan Atıf Farkı"] = int(scholar_total) - int(report.get("total_work_citations", 0))
+        if scholar_h > 0:
+            summary_row["Google Scholar h"] = int(scholar_h)
+        if scholar_i10 > 0:
+            summary_row["Google Scholar i10"] = int(scholar_i10)
+        if scholar_since_total > 0:
+            summary_row[f"Scholar Atıf ({scholar_since_year}+)"] = int(scholar_since_total)
+        if scholar_since_h > 0:
+            summary_row[f"Scholar h ({scholar_since_year}+)"] = int(scholar_since_h)
+        if rg_reads_total > 0:
+            summary_row["ResearchGate Reads (Manuel)"] = int(rg_reads_total)
+        if rg_zero_cite_reads > 0:
+            summary_row["Atıfsız Okunan Eser (Manuel)"] = int(rg_zero_cite_reads)
         summary_df = pd.DataFrame([summary_row])
 
     dl1, dl2, dl3 = st.columns(3)
@@ -999,6 +1070,14 @@ if uploaded_csv is not None:
     st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
     st.caption("Not: Bu kayıtlar ana veriye karıştırılmaz; yalnızca bu oturumda işlenir.")
     if not extra_df.empty:
+        if "Okuma (Reads)" in extra_df.columns:
+            zero_cite_df = extra_df[extra_df.get("Atıf (CSV)", 0) == 0] if "Atıf (CSV)" in extra_df.columns else extra_df[extra_df["Okuma (Reads)"] > 0]
+            k1, k2 = st.columns(2)
+            k1.metric("CSV Toplam Okuma (Reads)", int(extra_df["Okuma (Reads)"].sum()))
+            k2.metric("Okuması Olan Kayıt Sayısı", int((extra_df["Okuma (Reads)"] > 0).sum()))
+            if not zero_cite_df.empty:
+                st.caption("Atıfsız ama okuma kaydı bulunan satırlar:")
+                show_df(zero_cite_df)
         show_df(extra_df)
     else:
         st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
