@@ -931,4 +931,76 @@ if report and report.get("rows"):
     show_df(filtered_df)
 
     safe_source = source_label.lower().split()[0]
-    external_df = filtered_df[filtered
+    external_df = filtered_df[filtered_df["Öz-Atıf mı?"] == "Hayır"]
+    summary_df = None
+    if not external_df.empty:
+        coauthor_map = external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"].agg(
+            lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar"
+        )
+        counts = external_df["Atıf Veren Yazar"].value_counts()
+        top15_df = pd.DataFrame(
+            {
+                "Yazar": counts.head(15).index,
+                "Atıf Sayısı": counts.head(15).values.astype(int),
+            }
+        )
+        top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
+        other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
+
+        summary_row = {
+            "Kaynak": source_label,
+            "Tarama Zamanı": report.get("generated_at", ""),
+            "Referans Kurum": report.get("affiliation_ref", ""),
+            "Taranan / Bulunan Eser": f"{report['work_count']} / {report.get('total_fetched_works', report['work_count'])}",
+            "Atıf Veren Makale": report["citing_work_count"],
+            "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
+            "Eşsiz Dış Yazar": int(counts.shape[0]),
+            "İlk 15 Dışı Satır Toplamı": other_total,
+            "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
+        }
+        if scholar_total > 0:
+            summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
+            summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - report["citing_work_count"]
+        summary_df = pd.DataFrame([summary_row])
+
+    dl1, dl2, dl3 = st.columns(3)
+    dl1.download_button(
+        "Atıf Satırları CSV",
+        data=filtered_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{report['author_id']}_{safe_source}_citing_papers.csv",
+        mime="text/csv",
+    )
+    if summary_df is not None:
+        dl2.download_button(
+            "Özet Rapor CSV",
+            data=summary_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{report['author_id']}_{safe_source}_summary.csv",
+            mime="text/csv",
+        )
+    dl3.download_button(
+        "Raporu HTML İndir",
+        data=build_html_report(report, filtered_df, summary_df).encode("utf-8"),
+        file_name=f"{report['author_id']}_{safe_source}_report.html",
+        mime="text/html",
+    )
+
+    render_yearly_citations_chart(filtered_df, source_label, mode=yearly_mode)
+
+    if not external_df.empty:
+        st.subheader(f"En Çok Atıf Veren Yazarlar ({source_label}, Öz-Atıf Hariç)")
+        st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
+        render_red_bar_chart(top15_df)
+
+        st.subheader("Özet Satırı")
+        show_df(summary_df)
+
+if uploaded_csv is not None:
+    extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
+    st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
+    st.caption("Not: Bu kayıtlar ana veriye karıştırılmaz; yalnızca bu oturumda işlenir.")
+    if not extra_df.empty:
+        show_df(extra_df)
+    else:
+        st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
+
+st.caption("Not: Uygulama ziyaretçi kimliği kaydetmez; analitik scripti yalnızca Streamlit Secrets üzerinden tanımlanırsa çalışır.")
