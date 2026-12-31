@@ -1,4 +1,6 @@
+import re
 import time
+import unicodedata
 import pandas as pd
 import requests
 import streamlit as st
@@ -31,6 +33,42 @@ def inject_analytics():
 
 
 inject_analytics()
+
+
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text).lower()
+    s = (
+        s.replace("ı", "i")
+        .replace("İ", "i")
+        .replace("ğ", "g")
+        .replace("ü", "u")
+        .replace("ş", "s")
+        .replace("ö", "o")
+        .replace("ç", "c")
+    )
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"\b(universitesi|universitesi|university|univ|uni)\b", " ", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def affiliation_matches(aff_text: str, query: str) -> bool:
+    q_norm = normalize_text(query)
+    if not q_norm:
+        return True
+    a_norm = normalize_text(aff_text)
+    if not a_norm:
+        return False
+    if q_norm in a_norm:
+        return True
+    tokens = [t for t in q_norm.split() if len(t) >= 3]
+    if not tokens:
+        return False
+    return all(t in a_norm for t in tokens)
 
 
 def _wait_429(response, attempt: int):
@@ -109,9 +147,22 @@ def extract_openalex_author_affiliation(author_obj: dict) -> str:
     return "; ".join(names)
 
 
+def work_matches_author_affiliation(work: dict, author_id: str, affiliation_query: str) -> bool:
+    if not affiliation_query.strip():
+        return True
+    for auth in work.get("authorships") or []:
+        a_info = auth.get("author") or {}
+        aid = (a_info.get("id") or "").split("/")[-1]
+        if aid == author_id:
+            aff_str = extract_openalex_institutions(auth)
+            if affiliation_matches(aff_str, affiliation_query):
+                return True
+    return False
+
+
 @st.cache_data(ttl=7200, show_spinner=False)
 def search_authors(query: str, mailto: str, api_key: str):
-    params = {"search": query.strip(), "per-page": 10}
+    params = {"search": query.strip(), "per-page": 15}
     if mailto:
         params["mailto"] = mailto
     if api_key:
@@ -205,7 +256,7 @@ def s2_search_authors(query: str, api_key: str):
         f"{S2_BASE}/author/search",
         params={
             "query": query.strip(),
-            "limit": 10,
+            "limit": 15,
             "fields": "authorId,name,paperCount,citationCount,affiliations",
         },
         timeout=15,
@@ -301,23 +352,38 @@ def s2_build_report(
     }
 
 
-def rank_authors_by_affiliation(authors: list, affiliation_query: str, is_s2: bool = False) -> list:
-    aff_norm = affiliation_query.strip().lower()
-    if not aff_norm:
-        return authors
+def filter_and_rank_authors(
+    authors: list,
+    affiliation_query: str,
+    strict_filter: bool,
+    is_s2: bool = False,
+) -> tuple[list, bool]:
+    if not affiliation_query.strip():
+        return authors, False
+
+    def aff_text(a):
+        if is_s2:
+            return " ".join([str(x) for x in (a.get("affiliations") or [])])
+        return extract_openalex_author_affiliation(a)
+
+    matched = [a for a in authors if affiliation_matches(aff_text(a), affiliation_query)]
+    fallback_used = False
+
+    if strict_filter:
+        if matched:
+            authors_out = matched
+        else:
+            authors_out = authors
+            fallback_used = True
+    else:
+        authors_out = authors
 
     def score(a):
-        if is_s2:
-            affs = a.get("affiliations") or []
-            aff_text = " ".join([str(x) for x in affs]).lower()
-            count_val = a.get("paperCount") or 0
-        else:
-            aff_text = extract_openalex_author_affiliation(a).lower()
-            count_val = a.get("works_count") or 0
-        match = 0 if aff_norm in aff_text else 1
+        match = 0 if affiliation_matches(aff_text(a), affiliation_query) else 1
+        count_val = a.get("paperCount" if is_s2 else "works_count") or 0
         return (match, -int(count_val))
 
-    return sorted(authors, key=score)
+    return sorted(authors_out, key=score), fallback_used
 
 
 def show_df(df: pd.DataFrame):
@@ -480,6 +546,14 @@ affiliation_query = st.text_input(
     "Kurum / Affiliation referansı (isteğe bağlı)",
     value="Selçuk Üniversitesi",
 )
+strict_profile_aff = st.checkbox(
+    "Sadece referans kurumla eşleşen profilleri göster",
+    value=True,
+)
+filter_works_by_aff = st.checkbox(
+    "Çok kurumlu profillerde yalnızca referans kurumun geçtiği eserleri tara",
+    value=True,
+)
 max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 1)
@@ -558,9 +632,17 @@ authors = st.session_state.get("authors_cache", [])
 s2_authors = st.session_state.get("s2_authors_cache", [])
 
 if active_source == "openalex" and authors:
-    ranked_authors = rank_authors_by_affiliation(authors, affiliation_query, is_s2=False)
+    filtered_authors, fallback_used = filter_and_rank_authors(
+        authors,
+        affiliation_query,
+        strict_filter=strict_profile_aff,
+        is_s2=False,
+    )
+    if fallback_used:
+        st.info("Referans kurumla doğrudan eşleşen profil bulunamadı; tüm aday profiller gösteriliyor.")
+
     options = {}
-    for a in ranked_authors:
+    for a in filtered_authors:
         aff_label = extract_openalex_author_affiliation(a)
         aff_part = f" — {aff_label}" if aff_label else ""
         label = f"{a['display_name']} ({a.get('works_count', 0)} eser){aff_part}"
@@ -578,6 +660,18 @@ if active_source == "openalex" and authors:
             if show_debug:
                 st.code(f"OpenAlex eser çekme hatası: {exc}")
             author_works = []
+
+        total_fetched_works = len(author_works)
+        if filter_works_by_aff and affiliation_query.strip() and author_works:
+            matched_works = [
+                w for w in author_works if work_matches_author_affiliation(w, author_id, affiliation_query)
+            ]
+            if matched_works:
+                author_works = matched_works
+            else:
+                st.warning(
+                    "Çekilen eserlerde referans kurum eşleşmesi bulunamadı; tüm eserler taranıyor."
+                )
 
         work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
         if work_ids:
@@ -630,6 +724,7 @@ if active_source == "openalex" and authors:
                     "author_id": author_id,
                     "affiliation_ref": affiliation_query.strip(),
                     "work_count": len(work_ids),
+                    "total_fetched_works": total_fetched_works,
                     "citing_work_count": len(citing_work_ids),
                     "rows": rows,
                 }
@@ -637,104 +732,18 @@ if active_source == "openalex" and authors:
                 st.info("Bu yazar için atıf satırı üretilemedi.")
 
 elif active_source == "s2" and s2_authors:
-    ranked_s2 = rank_authors_by_affiliation(s2_authors, affiliation_query, is_s2=True)
+    filtered_s2, fallback_used = filter_and_rank_authors(
+        s2_authors,
+        affiliation_query,
+        strict_filter=strict_profile_aff,
+        is_s2=True,
+    )
+    if fallback_used:
+        st.info("Semantic Scholar'da referans kurumla eşleşen profil bulunamadı; tüm adaylar gösteriliyor.")
+
     s2_options = {}
-    for a in ranked_s2:
+    for a in filtered_s2:
         aid = a.get("authorId")
         if not aid:
             continue
-        affs = a.get("affiliations") or []
-        aff_str = ", ".join([str(x) for x in affs if x])
-        aff_part = f" — {aff_str}" if aff_str else ""
-        label = f"{a.get('name')} ({a.get('paperCount', 0)} eser, {a.get('citationCount', 0)} atıf){aff_part}"
-        s2_options[label] = aid
-
-    if s2_options:
-        selected_s2_label = st.selectbox("Profil seçin (Semantic Scholar Yedek)", list(s2_options.keys()))
-        s2_author_id = s2_options[selected_s2_label]
-        run_s2_report = st.button("Semantic Scholar Raporunu Oluştur")
-        if run_scan or run_s2_report:
-            try:
-                with st.spinner("Semantic Scholar üzerinden özet atıf raporu hazırlanıyor..."):
-                    s2_report = s2_build_report(s2_author_id, selected_s2_label, max_works, S2_API_KEY)
-                if s2_report:
-                    s2_report["affiliation_ref"] = affiliation_query.strip()
-                    st.session_state["last_report"] = s2_report
-                else:
-                    st.info("Semantic Scholar yedeğinden yeterli atıf satırı dönmedi.")
-            except Exception as s2_rep_exc:
-                st.warning("Semantic Scholar rapor çekimi başarısız oldu.")
-                if show_debug:
-                    st.code(f"Semantic Scholar rapor hatası: {s2_rep_exc}")
-
-report = st.session_state.get("last_report")
-if report and report.get("rows"):
-    source_label = report.get("source", "OpenAlex")
-    df = pd.DataFrame(report["rows"])
-    if report.get("affiliation_ref"):
-        st.caption(f"Referans kurum: {report['affiliation_ref']}")
-    st.subheader(f"Atıf Verenler ({source_label} — İsim İsim)")
-    show_df(df)
-
-    safe_source = source_label.lower().split()[0]
-    st.download_button(
-        f"{source_label.split()[0]} CSV Olarak İndir",
-        data=df.to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"{report['author_id']}_{safe_source}_atif_verenler.csv",
-        mime="text/csv",
-    )
-
-    render_yearly_citations_chart(df, source_label, mode=yearly_mode)
-
-    external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
-    if not external_df.empty:
-        coauthor_map = (
-            external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"]
-            .agg(lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar")
-        )
-        counts = external_df["Atıf Veren Yazar"].value_counts()
-        top15_df = pd.DataFrame(
-            {
-                "Yazar": counts.head(15).index,
-                "Atıf Sayısı": counts.head(15).values.astype(int),
-            }
-        )
-        top15_df["Tür"] = top15_df["Yazar"].map(coauthor_map).fillna("Dış Yazar")
-
-        other_total = int(counts.iloc[15:].sum()) if len(counts) > 15 else 0
-
-        st.subheader(f"En Çok Atıf Veren Yazarlar ({source_label}, Öz-Atıf Hariç)")
-        st.caption("Mobil uyumlu yatay görünüm — tüm yazar adları kesilmeden listelenir.")
-        render_red_bar_chart(top15_df)
-
-        summary_row = {
-            "Kaynak": source_label,
-            "Referans Kurum": report.get("affiliation_ref", ""),
-            "İncelenen Eser": report["work_count"],
-            "Atıf Veren Makale": report["citing_work_count"],
-            "Dış Atıf Kaydı (Yazar×Makale)": len(external_df),
-            "Eşsiz Dış Yazar": int(counts.shape[0]),
-            "İlk 15 Dışı Satır Toplamı": other_total,
-            "Eski Ortak Yazar Atıf Satırı": int((external_df["Eski Ortak Yazar mı?"] == "Evet").sum()),
-        }
-        if scholar_total > 0:
-            summary_row["Google Scholar Toplam Atıf"] = int(scholar_total)
-            summary_row["Scholar - Atıf Veren Makale Farkı"] = int(scholar_total) - report["citing_work_count"]
-
-        summary_df = pd.DataFrame([summary_row])
-        st.subheader("Özet Satırı")
-        show_df(summary_df)
-
-if uploaded_csv is not None:
-    extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
-    st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
-    st.caption(
-        "Not: Bu kayıtlar ana veriye karıştırılmaz; yazar ID'si içermediğinden "
-        "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
-    )
-    if not extra_df.empty:
-        show_df(extra_df)
-    else:
-        st.info("Yüklenen CSV dosyasında okunabilir satır bulunamadı.")
-
-st.caption("Not: Uygulama ziyaretçi kimliği kaydetmez; analitik scripti yalnızca Streamlit Secrets üzerinden tanımlanırsa çalışır.")
+        affs =
