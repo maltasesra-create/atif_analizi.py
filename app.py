@@ -139,8 +139,7 @@ def extract_openalex_author_affiliation(author_obj: dict) -> str:
             names.append(name)
     if names:
         return "; ".join(names)
-    last_inst = author_obj.get("last_known_institutions") or []
-    for inst in last_inst:
+    for inst in author_obj.get("last_known_institutions") or []:
         name = (inst or {}).get("display_name")
         if name and name not in names:
             names.append(name)
@@ -370,11 +369,8 @@ def filter_and_rank_authors(
     fallback_used = False
 
     if strict_filter:
-        if matched:
-            authors_out = matched
-        else:
-            authors_out = authors
-            fallback_used = True
+        authors_out = matched if matched else authors
+        fallback_used = not bool(matched)
     else:
         authors_out = authors
 
@@ -411,12 +407,7 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
             alt.Chart(top15_df)
             .mark_bar()
             .encode(
-                y=alt.Y(
-                    "Yazar:N",
-                    sort="-x",
-                    title="Yazar",
-                    axis=alt.Axis(labelLimit=260),
-                ),
+                y=alt.Y("Yazar:N", sort="-x", title="Yazar", axis=alt.Axis(labelLimit=260)),
                 x=alt.X("Atıf Sayısı:Q", title="Atıf Sayısı"),
                 color=alt.Color(
                     "Tür:N",
@@ -452,22 +443,13 @@ def render_yearly_citations_chart(df: pd.DataFrame, source_label: str, mode: str
     if mode == "Tekil Makale":
         base_df = work_df.drop_duplicates(subset=["Atıf Veren Makale", "Yıl_num"])
         metric_col = "Atıf Veren Makale Sayısı"
-        yearly_df = (
-            base_df.groupby("Yıl_num")
-            .size()
-            .reset_index(name=metric_col)
-            .sort_values("Yıl_num")
-        )
         caption = "Tekil atıf veren makale (başlık + yıl) bazında hesaplanır; boş/geçersiz yıllar hariçtir."
     else:
+        base_df = work_df
         metric_col = "Atıf Satırı Sayısı"
-        yearly_df = (
-            work_df.groupby("Yıl_num")
-            .size()
-            .reset_index(name=metric_col)
-            .sort_values("Yıl_num")
-        )
         caption = "Yazar × makale satırı bazında hesaplanır; boş/geçersiz yıllar hariçtir."
+
+    yearly_df = base_df.groupby("Yıl_num").size().reset_index(name=metric_col).sort_values("Yıl_num")
 
     st.subheader(f"Yıllara Göre Atıf İstatistiği ({source_label})")
     st.caption(caption)
@@ -498,23 +480,9 @@ def normalize_uploaded_csv(uploaded_file, author_query: str):
         return pd.DataFrame()
 
     col_map = {c.lower().strip(): c for c in ext_df.columns}
-    author_col = (
-        col_map.get("atıf veren yazar")
-        or col_map.get("author")
-        or col_map.get("authors")
-        or ext_df.columns[0]
-    )
-    aff_col = (
-        col_map.get("atıf veren kurum")
-        or col_map.get("affiliation")
-        or col_map.get("affiliations")
-        or col_map.get("institution")
-    )
-    title_col = (
-        col_map.get("atıf veren makale")
-        or col_map.get("title")
-        or col_map.get("article")
-    )
+    author_col = col_map.get("atıf veren yazar") or col_map.get("author") or col_map.get("authors") or ext_df.columns[0]
+    aff_col = col_map.get("atıf veren kurum") or col_map.get("affiliation") or col_map.get("institution")
+    title_col = col_map.get("atıf veren makale") or col_map.get("title") or col_map.get("article")
     year_col = col_map.get("yıl") or col_map.get("year")
 
     author_norm = author_query.strip().lower()
@@ -541,44 +509,28 @@ def clear_all_state():
         st.session_state.pop(k, None)
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltaş Çağıl")
+author_query = st.text_input("Akademisyen adı yazın", value="", placeholder="Örn: Ahmet Yılmaz")
 affiliation_query = st.text_input(
     "Kurum / Affiliation referansı (isteğe bağlı)",
-    value="Selçuk Üniversitesi",
+    value="",
+    placeholder="Örn: Selçuk Üniversitesi",
 )
-strict_profile_aff = st.checkbox(
-    "Sadece referans kurumla eşleşen profilleri göster",
-    value=True,
-)
+strict_profile_aff = st.checkbox("Sadece referans kurumla eşleşen profilleri göster", value=False)
 filter_works_by_aff = st.checkbox(
     "Çok kurumlu profillerde yalnızca referans kurumun geçtiği eserleri tara",
     value=False,
 )
+hide_self_citations = st.checkbox("Tabloda öz-atıf satırlarını gizle", value=False)
 max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 100, step=10)
 chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=2)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 1)
-yearly_mode = st.radio(
-    "Yıllık atıf grafiği sayım birimi",
-    ["Tekil Makale", "Satır (Yazar×Makale)"],
-    horizontal=True,
-)
-enable_s2_fallback = st.checkbox(
-    "OpenAlex yanıt vermezse Semantic Scholar yedeğini dene",
-    value=True,
-)
+yearly_mode = st.radio("Yıllık atıf grafiği sayım birimi", ["Tekil Makale", "Satır (Yazar×Makale)"], horizontal=True)
+enable_s2_fallback = st.checkbox("OpenAlex yanıt vermezse Semantic Scholar yedeğini dene", value=True)
 show_debug = st.checkbox("Hata detaylarını göster", value=True)
 
 with st.expander("Google Scholar Karşılaştırma ve Ayrı CSV Kontrolü (İsteğe Bağlı)"):
-    scholar_total = st.number_input(
-        "Google Scholar toplam atıf sayısı (yalnızca kıyas için)",
-        min_value=0,
-        step=1,
-        value=0,
-    )
-    uploaded_csv = st.file_uploader(
-        "Ek atıf listesi CSV yükle (ana tabloya karışmaz)",
-        type=["csv"],
-    )
+    scholar_total = st.number_input("Google Scholar toplam atıf sayısı (yalnızca kıyas için)", min_value=0, step=1, value=0)
+    uploaded_csv = st.file_uploader("Ek atıf listesi CSV yükle (ana tabloya karışmaz)", type=["csv"])
 
 col_run, col_clear = st.columns([2, 1])
 run_scan = col_run.button("Analizi Başlat / Yenile", type="primary")
@@ -620,10 +572,8 @@ if run_scan and query_clean:
             except Exception as s2_exc:
                 st.session_state["s2_authors_cache"] = []
                 st.session_state["active_source"] = "none"
-                s2_err = f"Semantic Scholar arama hatası: {s2_exc}"
-                st.info("Semantic Scholar yedeği de şu an yanıt vermedi.")
                 if show_debug:
-                    st.code(s2_err)
+                    st.code(f"Semantic Scholar arama hatası: {s2_exc}")
         else:
             st.session_state["active_source"] = "none"
 
@@ -632,12 +582,7 @@ authors = st.session_state.get("authors_cache", [])
 s2_authors = st.session_state.get("s2_authors_cache", [])
 
 if active_source == "openalex" and authors:
-    filtered_authors, fallback_used = filter_and_rank_authors(
-        authors,
-        affiliation_query,
-        strict_filter=strict_profile_aff,
-        is_s2=False,
-    )
+    filtered_authors, fallback_used = filter_and_rank_authors(authors, affiliation_query, strict_profile_aff, is_s2=False)
     if fallback_used:
         st.info("Referans kurumla doğrudan eşleşen profil bulunamadı; tüm aday profiller gösteriliyor.")
 
@@ -654,8 +599,9 @@ if active_source == "openalex" and authors:
     if options:
         selected_label = st.selectbox("Profil seçin (OpenAlex)", list(options.keys()))
         author_id = options[selected_label]
+        fetch_now = st.button("Seçili Profilin Atıflarını Getir")
 
-        if run_scan:
+        if run_scan or fetch_now:
             try:
                 with st.spinner("Yazar eserleri çekiliyor..."):
                     author_works = fetch_author_works(author_id, max_works, OPENALEX_MAILTO, OPENALEX_API_KEY)
@@ -667,15 +613,11 @@ if active_source == "openalex" and authors:
 
             total_fetched_works = len(author_works)
             if filter_works_by_aff and affiliation_query.strip() and author_works:
-                matched_works = [
-                    w for w in author_works if work_matches_author_affiliation(w, author_id, affiliation_query)
-                ]
+                matched_works = [w for w in author_works if work_matches_author_affiliation(w, author_id, affiliation_query)]
                 if matched_works:
                     author_works = matched_works
                 else:
-                    st.warning(
-                        "Çekilen eserlerde referans kurum eşleşmesi bulunamadı; tüm eserler taranıyor."
-                    )
+                    st.warning("Çekilen eserlerde referans kurum eşleşmesi bulunamadı; tüm eserler taranıyor.")
 
             work_ids = [w["id"].split("/")[-1] for w in author_works if w.get("id")]
             if work_ids:
@@ -736,16 +678,9 @@ if active_source == "openalex" and authors:
                     st.info("Bu yazar için atıf satırı üretilemedi.")
             else:
                 st.info("Bu profil için taranabilir eser bulunamadı.")
-    else:
-        st.info("Seçilebilir OpenAlex profili bulunamadı.")
 
 elif active_source == "s2" and s2_authors:
-    filtered_s2, fallback_used = filter_and_rank_authors(
-        s2_authors,
-        affiliation_query,
-        strict_filter=strict_profile_aff,
-        is_s2=True,
-    )
+    filtered_s2, fallback_used = filter_and_rank_authors(s2_authors, affiliation_query, strict_profile_aff, is_s2=True)
     if fallback_used:
         st.info("Semantic Scholar'da referans kurumla eşleşen profil bulunamadı; tüm adaylar gösteriliyor.")
 
@@ -782,29 +717,30 @@ report = st.session_state.get("last_report")
 if report and report.get("rows"):
     source_label = report.get("source", "OpenAlex")
     df = pd.DataFrame(report["rows"])
+    display_df = df[df["Öz-Atıf mı?"] == "Hayır"] if hide_self_citations else df
+
     if report.get("affiliation_ref"):
         st.caption(
             f"Referans kurum: {report['affiliation_ref']} | "
             f"Taranan eser: {report['work_count']} / {report.get('total_fetched_works', report['work_count'])}"
         )
     st.subheader(f"Atıf Verenler ({source_label} — İsim İsim)")
-    show_df(df)
+    show_df(display_df)
 
     safe_source = source_label.lower().split()[0]
     st.download_button(
         f"{source_label.split()[0]} CSV Olarak İndir",
-        data=df.to_csv(index=False).encode("utf-8-sig"),
+        data=display_df.to_csv(index=False).encode("utf-8-sig"),
         file_name=f"{report['author_id']}_{safe_source}_atif_verenler.csv",
         mime="text/csv",
     )
 
-    render_yearly_citations_chart(df, source_label, mode=yearly_mode)
+    render_yearly_citations_chart(display_df, source_label, mode=yearly_mode)
 
     external_df = df[df["Öz-Atıf mı?"] == "Hayır"]
     if not external_df.empty:
-        coauthor_map = (
-            external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"]
-            .agg(lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar")
+        coauthor_map = external_df.groupby("Atıf Veren Yazar")["Eski Ortak Yazar mı?"].agg(
+            lambda s: "Eski Ortak Yazar" if (s == "Evet").any() else "Dış Yazar"
         )
         counts = external_df["Atıf Veren Yazar"].value_counts()
         top15_df = pd.DataFrame(
@@ -842,10 +778,7 @@ if report and report.get("rows"):
 if uploaded_csv is not None:
     extra_df = normalize_uploaded_csv(uploaded_csv, author_query)
     st.subheader("Ek CSV Karşılaştırma (Ham / Kontrol Amaçlı)")
-    st.caption(
-        "Not: Bu kayıtlar ana veriye karıştırılmaz; yazar ID'si içermediğinden "
-        "öz-atıf ve eski ortak yazar kontrolü uygulanmaz."
-    )
+    st.caption("Not: Bu kayıtlar ana veriye karıştırılmaz; yazar ID'si içermediğinden öz-atıf ve eski ortak yazar kontrolü uygulanmaz.")
     if not extra_df.empty:
         show_df(extra_df)
     else:
