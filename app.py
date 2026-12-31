@@ -578,6 +578,39 @@ def render_red_bar_chart(top15_df: pd.DataFrame):
         st.bar_chart(series, color="#dc2626")
 
 
+def render_cited_works_blue_chart(cited_works_df: pd.DataFrame):
+    if cited_works_df.empty or "Atıf Sayısı" not in cited_works_df.columns:
+        return
+
+    work_df = cited_works_df.copy()
+    work_df["Atıf Sayısı"] = pd.to_numeric(work_df["Atıf Sayısı"], errors="coerce").fillna(0).astype(int)
+    work_df = work_df.sort_values("Atıf Sayısı", ascending=False).head(15).copy()
+    if work_df.empty or work_df["Atıf Sayısı"].sum() == 0:
+        return
+
+    work_df["Eser Etiketi"] = work_df.apply(
+        lambda r: f"({r.get('Yıl') or '-'}) {str(r.get('Başlık') or '')[:65]}",
+        axis=1,
+    )
+    series = work_df.set_index("Eser Etiketi")["Atıf Sayısı"]
+    try:
+        import altair as alt
+
+        chart = (
+            alt.Chart(work_df)
+            .mark_bar(color="#2563eb")
+            .encode(
+                y=alt.Y("Eser Etiketi:N", sort="-x", title="Atıf Alan Eser", axis=alt.Axis(labelLimit=320)),
+                x=alt.X("Atıf Sayısı:Q", title="Atıf Sayısı", axis=alt.Axis(format="d")),
+                tooltip=["Başlık", "Yıl", "Eser Türü", "Atıf Sayısı", "DOI"],
+            )
+            .properties(height=480)
+        )
+        show_chart(chart, series, "#2563eb")
+    except Exception:
+        st.bar_chart(series, color="#2563eb")
+
+
 def render_yearly_citations_chart(df: pd.DataFrame, source_label: str, mode: str = "Tekil Makale"):
     if "Yıl" not in df.columns or df.empty:
         return
@@ -1032,6 +1065,8 @@ if report:
             file_name=f"{report['author_id']}_{safe_source}_cited_works.csv",
             mime="text/csv",
         )
+        st.caption("En çok atıf alan eserleriniz (mavi görünüm — ilk 15 eser).")
+        render_cited_works_blue_chart(cited_works_df)
 
     filtered_df = pd.DataFrame()
     summary_df = None
