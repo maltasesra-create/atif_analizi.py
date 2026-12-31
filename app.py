@@ -74,18 +74,18 @@ def affiliation_matches(aff_text: str, query: str) -> bool:
 def _wait_429(response, attempt: int):
     retry_after = response.headers.get("Retry-After") if response is not None else None
     if retry_after and retry_after.isdigit():
-        time.sleep(min(int(retry_after), 8))
+        time.sleep(min(int(retry_after), 5))
     else:
-        time.sleep(min(2 * (attempt + 1), 8))
+        time.sleep(min(1.5 * (attempt + 1), 5))
 
 
 def _get_json(
     url: str,
     params: dict | None = None,
-    timeout: int = 18,
+    timeout: int = 12,
     raise_on_error: bool = False,
     headers: dict | None = None,
-    retries: int = 3,
+    retries: int = 2,
 ) -> dict:
     last_exc = None
     req_headers = dict(headers) if headers is not None else {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
@@ -100,14 +100,14 @@ def _get_json(
                 continue
             if r.status_code in (500, 502, 503, 504):
                 last_exc = requests.HTTPError(f"{r.status_code} Server Error: {url}", response=r)
-                time.sleep(min(1.5 * (attempt + 1), 6))
+                time.sleep(min(1.2 * (attempt + 1), 4))
                 continue
             r.raise_for_status()
             payload = r.json()
             return payload if isinstance(payload, dict) else {}
         except Exception as exc:
             last_exc = exc
-            time.sleep(0.8 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
 
     if raise_on_error and last_exc is not None:
         raise last_exc
@@ -170,7 +170,7 @@ def search_authors(query: str, mailto: str, api_key: str):
     data = _get_json(
         "https://api.openalex.org/authors",
         params=params,
-        timeout=15,
+        timeout=12,
         raise_on_error=True,
         headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
     )
@@ -198,7 +198,7 @@ def fetch_author_works(author_id: str, max_works: int, mailto: str, api_key: str
         data = _get_json(
             "https://api.openalex.org/works",
             params=params,
-            timeout=20,
+            timeout=15,
             raise_on_error=True,
             headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
         )
@@ -207,7 +207,7 @@ def fetch_author_works(author_id: str, max_works: int, mailto: str, api_key: str
             break
         works.extend(batch)
         cursor = (data.get("meta") or {}).get("next_cursor")
-        time.sleep(0.2)
+        time.sleep(0.1)
     return works[:max_works]
 
 
@@ -233,7 +233,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int, mailto: str, 
         data = _get_json(
             "https://api.openalex.org/works",
             params=params,
-            timeout=20,
+            timeout=15,
             raise_on_error=False,
             headers={"User-Agent": f"mailto:{mailto or 'research@example.org'}"},
         )
@@ -243,7 +243,7 @@ def fetch_citing_chunk(chunk_ids: tuple, max_pages_per_chunk: int, mailto: str, 
         results.extend(batch)
         cursor = (data.get("meta") or {}).get("next_cursor")
         pages += 1
-        time.sleep(0.35)
+        time.sleep(0.15)
     return results
 
 
@@ -259,10 +259,10 @@ def s2_search_authors(query: str, api_key: str):
             "limit": 15,
             "fields": "authorId,name,paperCount,citationCount,affiliations",
         },
-        timeout=15,
+        timeout=12,
         raise_on_error=True,
         headers=headers,
-        retries=3 if api_key else 2,
+        retries=2 if api_key else 1,
     )
     return data.get("data", [])
 
@@ -273,7 +273,7 @@ def s2_build_report(
     author_name: str,
     max_works: int,
     api_key: str,
-    max_citations_per_paper: int = 50,
+    max_citations_per_paper: int = 25,
 ):
     headers = {"User-Agent": f"mailto:{OPENALEX_MAILTO}"}
     if api_key:
@@ -285,10 +285,10 @@ def s2_build_report(
             "limit": min(100, max_works),
             "fields": "paperId,title,year,citationCount,authors",
         },
-        timeout=18,
+        timeout=14,
         raise_on_error=True,
         headers=headers,
-        retries=3 if api_key else 2,
+        retries=2 if api_key else 1,
     )
     papers = papers_resp.get("data", [])[:max_works]
     if not papers:
@@ -304,17 +304,17 @@ def s2_build_report(
     rows = []
     citing_paper_ids = set()
 
-    for p in papers[: min(25, len(papers))]:
+    for p in papers[: min(15, len(papers))]:
         pid = p.get("paperId")
         if not pid or (p.get("citationCount") or 0) == 0:
             continue
         cit_resp = _get_json(
             f"{S2_BASE}/paper/{pid}/citations",
             params={"limit": max_citations_per_paper, "fields": "paperId,title,year,authors"},
-            timeout=18,
+            timeout=14,
             raise_on_error=False,
             headers=headers,
-            retries=2,
+            retries=1,
         )
         for item in cit_resp.get("data") or []:
             citing = item.get("citingPaper") or {}
@@ -337,7 +337,7 @@ def s2_build_report(
                             "Atıf Veren Makale": title,
                         }
                     )
-        time.sleep(0.4 if api_key else 1.0)
+        time.sleep(0.25 if api_key else 0.5)
 
     if not rows:
         return None
@@ -541,7 +541,7 @@ def clear_all_state():
         st.session_state.pop(k, None)
 
 
-author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltaş Çağil")
+author_query = st.text_input("Akademisyen adı yazın", value="Esra Maltaş Çağıl")
 affiliation_query = st.text_input(
     "Kurum / Affiliation referansı (isteğe bağlı)",
     value="Selçuk Üniversitesi",
@@ -552,10 +552,10 @@ strict_profile_aff = st.checkbox(
 )
 filter_works_by_aff = st.checkbox(
     "Çok kurumlu profillerde yalnızca referans kurumun geçtiği eserleri tara",
-    value=True,
+    value=False,
 )
-max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 200, step=10)
-chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=1)
+max_works = st.slider("İncelenecek maksimum eser (1000'e kadar)", 10, 1000, 100, step=10)
+chunk_size = st.selectbox("Grup başına eser ID sayısı", [20, 40, 50], index=2)
 max_pages_per_chunk = st.slider("Grup başına sayfa limiti (x200 atıf veren makale)", 1, 5, 1)
 yearly_mode = st.radio(
     "Yıllık atıf grafiği sayım birimi",
